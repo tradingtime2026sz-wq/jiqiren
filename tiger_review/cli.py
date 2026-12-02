@@ -367,6 +367,11 @@ def cmd_alerts(args) -> None:
     alerts(args)
 
 
+def cmd_lhj_alerts(args) -> None:
+    from .lhj_alerts import cmd_lhj_alerts as run
+    run(args)
+
+
 def cmd_fupan(args) -> None:
     """私有复盘仓库：默认上传报告和状态；--pull 换机器时取回。"""
     from .fupan_sync import pull, push
@@ -403,6 +408,13 @@ def main() -> None:
     al.add_argument("--pins", help="回放接针名单，例如 TSLA:3.0,NVDA:2.5；省略百分数则算 ATR14")
     al.add_argument("--dry-run", action="store_true", help="只打印，不发 Telegram、不写去重状态")
     al.add_argument("--once", action="store_true", help="实盘只读取一轮，忽略常驻时段限制")
+    lh = sub.add_parser("lhj-alerts", help="李汉军体系播报（默认 native：三周期自己判方向、四价、移保护、障碍退出；card=只做卡方向；v2=旧版）")
+    lh.add_argument("--dry-run", action="store_true", help="只打印，不发 Telegram、不写去重状态")
+    lh.add_argument("--once", action="store_true", help="只评估一轮，忽略常驻时段限制")
+    lh.add_argument("--replay", help="YYYY-MM-DD：用历史 5 分钟线回放当天，只打印")
+    lh.add_argument("--syms", help="回放时临时指定票（逗号分隔），不读名单")
+    lh.add_argument("--side", choices=["long", "short"], default="long", help="配合 --syms 的方向")
+    lh.add_argument("--mode", choices=["native", "card", "v2"], default="native", help="native=三周期系统自己判方向（默认）；card=只做作战卡方向；v2=旧版 5 分钟机械确认")
     dm = sub.add_parser("demo"); dm.add_argument("--start", default="2026-06-15"); dm.add_argument("--end", default="2026-09-25")
     ld = sub.add_parser("leaders", help="时代领袖发言采集：抓一轮 Google News，新原话记到当天 leaders_raw.jsonl")
     ld.add_argument("--dry-run", action="store_true", help="只打印，不记文件、不记去重")
@@ -412,4 +424,4 @@ def main() -> None:
     args = ap.parse_args()
     {"doctor": cmd_doctor, "sync": cmd_sync, "review": cmd_review, "day": cmd_day, "demo": cmd_demo,
      "auto": cmd_auto, "recon": cmd_recon, "spike": cmd_spike, "note": cmd_note, "alerts": cmd_alerts,
-     "fupan": cmd_fupan, "leaders": cmd_leaders}[args.cmd](args)
+     "fupan": cmd_fupan, "leaders": cmd_leaders, "lhj-alerts": cmd_lhj_alerts}[args.cmd](args)

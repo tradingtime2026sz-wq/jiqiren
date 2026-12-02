@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.vock.lhj-quant-alerts</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/vock/Codes/tiger-review/.venv/bin/python</string>
+    <string>-m</string>
+    <string>tiger_review</string>
+    <string>lhj-alerts</string>
+    <string>--dry-run</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/vock/Codes/tiger-review</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONUNBUFFERED</key><string>1</string>
+  </dict>
+  <!-- 默认带 --dry-run＝只写日志不发群（影子运行，和人工对账满 20 个交易日、river 点头后，删掉这一行再重装才会发群）。周一到周五 09:40 启动（程序自己等到 09:45 才开始评估，16:00 / 半日市 13:00 退出）。机器必须是美东时区。 -->
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>40</integer></dict>
+    <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>40</integer></dict>
+    <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>40</integer></dict>
+    <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>40</integer></dict>
+    <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>40</integer></dict>
+  </array>
+  <!-- 日志放 ~/Library/Logs，不放 ~/Desktop（launchd 读桌面会被隐私权限拦） -->
+  <key>StandardOutPath</key><string>/Users/vock/Library/Logs/tiger-review/lhj-alerts.out.log</string>
+  <key>StandardErrorPath</key><string>/Users/vock/Library/Logs/tiger-review/lhj-alerts.err.log</string>
+</dict>
+</plist>

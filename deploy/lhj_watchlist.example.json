@@ -1,0 +1,10 @@
+{
+  "_说明": "复制成 data/lhj_watchlist.json 后按需改。方向由人定（long=做多 / short=做空）。示例全部 enabled=false（默认一个都不播），要播哪个，由人把 enabled 改成 true 并写清 expires。指数（QQQ/SPY/IWM 等）和指数期货（NQ/ES/RTY 等）会被自动拦掉。stocks 是作战卡之外想加的个股；futures 是全球期货，yahoo 是免费行情代码。",
+  "stocks": [
+    {"sym": "NVDA", "side": "long", "note": "示例：人工加的个股", "expires": "2026-12-31", "enabled": false}
+  ],
+  "futures": [
+    {"sym": "GC", "yahoo": "GC=F", "side": "long", "note": "示例：黄金（近两年回测的正期望几乎都来自金银牛市，不要外推）", "expires": "2026-12-31", "enabled": false},
+    {"sym": "SI", "yahoo": "SI=F", "side": "long", "note": "示例：白银（同上）", "expires": "2026-12-31", "enabled": false}
+  ]
+}
