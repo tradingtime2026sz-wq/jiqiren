@@ -1066,19 +1066,14 @@ class Engine:
         state["last_bar"] = bar["time_key"]
         if (spec.get("entry") or {}).get("mode") == "level":
             return self.pin_level(at, spec, bars, state, prior_closes)
-        # 对齐 spike_backtest.py:98 / spike.py:64：30 分钟滚动高点窗口 [max(0, i-30):i+1]
-        p0 = max(0, len(bars) - 31)
-        peak_i = max(range(p0, len(bars)), key=lambda i: float(bars[i]["high"]))
+        is_v2_pin = self.card.v2_active and (spec.get("source") == "v2" or sym in self.card.v2_only_pins)
+        if is_v2_pin:
+            return self._pin_v2(at, spec, bars, state, all_bars, prior_closes)
+        peak_i = max(range(len(bars)), key=lambda i: float(bars[i]["high"]))
         peak = float(bars[peak_i]["high"])
         identity = f"{bars[peak_i]['time_key']}:{peak}"
-        same_armed_plateau = (
-            state.get("armed_at") is not None
-            and state.get("peak_px") == peak
-            and bars[peak_i]["time_key"] <= state["armed_at"]
-        )
-        if not same_armed_plateau and identity != state.get("peak"):
-            state.update(peak=identity, peak_px=peak, armed_at=None)
-        active_identity = state.get("peak") or identity
+        if identity != state.get("peak"):
+            state.update(peak=identity, armed_at=None)
         low = min(float(b["low"]) for b in bars[peak_i:])
         close, opening = float(bar["close"]), float(bars[0]["open"])
         depth = peak / close - 1
@@ -1101,11 +1096,7 @@ class Engine:
         threshold = number(spec.get("pin_depth_pct"))
         if threshold is None or threshold <= 0:
             return
-        is_v2_only = sym in self.card.v2_only_pins
-        source_tag = "v2" if is_v2_only else "作战卡"
-        rule_id = spec.get("rule_id") or "spike.pin_catch"
-        card_ref = spec.get("card_ref") or {}
-        prefix = f"pin:{sym}:{active_identity}"
+        prefix = f"pin:{sym}:{identity}"
         arrival = prefix + ":arrived"
         outside = (f"现在已过 {self.card.main_window[1]} 的主要时段，只当提示。"
                    if not self.card.main_window[0] <= bar_at.strftime("%H:%M") <= self.card.main_window[1] else "")
@@ -1118,10 +1109,129 @@ class Engine:
             reasons = "、".join(good[k] for k, v in pts.items() if v)
             hist = ("历史：这种针（跌得够深、条件全齐），30 分钟内先弹 2% 的十次里约七次。" if score >= spec.get("best_score", self.card.rules["best_score"])
                     else "历史：这种针等站回均线再接，十次里约五次先涨 2%，约两次先跌破针底，仓位放小。")
-            head = f"「投研闭环·试跑 · 剧本③」 {sym} 插针了：准备接（买 Call）" if is_v2_only else f"{sym} 插针了：准备接（买 Call）"
-            lines = [head,
+            lines = [f"{sym} 插针了：准备接（买 Call）",
                      f"怎么做：先别进。等 1 分钟 K 线收盘重新站上 1 分钟 MA20 我再提醒「可以接」；进了之后针底 {low:.2f} 跌破就走。",
                      f"为什么：从今天最高点 {peak:.2f} 跌到 {close:.2f}，跌了 {depth:.1%}，超过它平时一天的波动（{threshold:.1%}）"
+                     + (f"，而且{reasons}。" if reasons else "。"), hist]
+            if spec.get("no_catch_if"):
+                lines.append(f"盘前写的不接情况：{spec['no_catch_if']}")
+            if outside:
+                lines.append(outside)
+            self.emit(arrival, at, lines)
+            if self.card.v2_active:
+                cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
+                self._record_trigger(arrival, at=at, sym=sym, playbook="③",
+                                     rule_id=spec.get("rule_id") or "spike.pin_catch",
+                                     side="做多", kind="插针了", price=close, stop=low,
+                                     cost_gate=cg, source="作战卡", card_ref=spec.get("card_ref") or {})
+            return  # 确认必须来自之后的一根已收盘分钟线。
+        period = int(self.card.rules["ma"])
+        closes = ((prior_closes or [])[-20:] + [float(b["close"]) for b in bars])[-period - 1:]
+        if bar["time_key"] <= state["armed_at"] or len(closes) < period + 1:
+            return
+        ma = sum(closes[-period:]) / period
+        before = sum(closes[:-1]) / period
+        if closes[-2] <= before and close > ma:
+            lines = [f"{sym} 可以接了：1 分钟收盘站回 1 分钟 MA20 了",
+                     f"怎么做：买当天到期、略虚值的 Call，进场价约 {close:.2f}；针底 {low:.2f} 跌破就走，{self.card.flat_by} 前全部了结。",
+                     f"为什么：这一分钟收在 {close:.2f}，重新站上了 1 分钟 MA20 {ma:.2f}。"]
+            if spec.get("no_catch_if"):
+                lines.append(f"盘前写的不接情况：{spec['no_catch_if']}")
+            if outside:
+                lines.append(outside)
+            self.emit(prefix + ":confirmed", at, lines)
+            if self.card.v2_active:
+                cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
+                self._record_trigger(prefix + ":confirmed", at=at, sym=sym, playbook="③",
+                                     rule_id=spec.get("rule_id") or "spike.pin_catch",
+                                     side="做多", kind="可以接", price=close, stop=low,
+                                     cost_gate=cg, source="作战卡", card_ref=spec.get("card_ref") or {})
+
+    def _pin_v2(self, at: datetime, spec: dict, bars: list[dict], state: dict,
+                all_bars: dict[str, list[dict]], prior_closes: list[float] | None = None) -> None:
+        """v2 ③（M_L3_PIN_MA20_RECLAIM）专用插针判定：100% 对齐 spike_backtest.py / spike.py / judge_pin_entry。"""
+        sym = spec["sym"]
+        bar = bars[-1]
+        close = float(bar["close"])
+        opening = float(bars[0]["open"])
+        is_v2_only = sym in self.card.v2_only_pins
+        source_tag = "v2" if (spec.get("source") == "v2" or is_v2_only) else "作战卡"
+        rule_id = spec.get("rule_id") or "spike.pin_catch"
+        card_ref = spec.get("card_ref") or {}
+        threshold = number(spec.get("pin_depth_pct"))
+
+        if state.get("confirmed_at"):
+            conf_prefix = state.get("confirmed_prefix") or f"pin:{sym}:{state.get('armed_identity') or state.get('peak')}"
+            if bar["time_key"] > state["confirmed_at"] and (conf_prefix + ":broke") not in self.state["sent"]:
+                conf_low = number(state.get("confirmed_low"))
+                if conf_low is not None and (float(bar["low"]) <= conf_low or close < conf_low):
+                    head = f"「投研闭环·试跑 · 剧本③」 {sym} 跌破针底 {conf_low:.2f}：止损出局" if is_v2_only else f"{sym} 跌破针底 {conf_low:.2f}：止损出局"
+                    blines = [head, f"怎么做：针底 {conf_low:.2f} 已跌破，按纪律止损。"]
+                    cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
+                    self.emit(conf_prefix + ":broke", at, blines, private=is_v2_only)
+                    self._record_trigger(conf_prefix + ":broke", at=at, sym=sym, playbook="③", rule_id=rule_id,
+                                         side="做多", kind="跌破针底", price=close, stop=conf_low,
+                                         cost_gate=cg, source=source_tag, card_ref=card_ref)
+            return
+
+        if len(bars) < 2:
+            return
+
+        # 对齐 spike_backtest.py:98-99 / spike.py:64-67 / judge_pin_entry:2074-2081：30m 滚动高点窗口 [p0:i]（不含当前柱 i）
+        p0 = max(0, len(bars) - 31)
+        peak_i = max(range(p0, len(bars) - 1), key=lambda i: float(bars[i]["high"]))
+        peak = float(bars[peak_i]["high"])
+        identity = f"{bars[peak_i]['time_key']}:{peak}"
+        low_leg = min(float(b["low"]) for b in bars[peak_i:])
+        depth = (peak / low_leg - 1.0) if low_leg > 0 else 0.0
+
+        prev = spec.get("prev_close")
+        q = {b["time_key"]: float(b["close"]) for b in all_bars.get("QQQ", [])}
+        leg = ratio(q.get(bar["time_key"]), q.get(bars[peak_i]["time_key"]))
+        bar_at = datetime.fromisoformat(bar["time_key"]).replace(tzinfo=ET)
+        elapsed = (bar_at - bar_at.replace(hour=9, minute=30, second=0)).total_seconds() / 60
+        rules = {r["id"]: r for r in self.card.rules["score"]}
+        gap = ratio(opening, prev)
+        pts = {"仍在开盘价上方": rules["above_open"]["points"] if close >= opening else 0,
+               "高开≥3%": rules["gap_up_ge"]["points"] if gap is not None and gap >= rules["gap_up_ge"]["threshold"] else 0,
+               "开盘30分钟后": rules["minutes_after_open_ge"]["points"] if elapsed >= rules["minutes_after_open_ge"]["threshold"] else 0,
+               "QQQ同期跌>0.4%": rules["qqq_same_window_drop_ge"]["points"] if leg is not None and leg <= -rules["qqq_same_window_drop_ge"]["threshold"] else 0}
+        score = min(sum(pts.values()), 4)
+        diag = self.diagnostics.setdefault(sym, {"depth": -1, "max_score": 0})
+        diag["max_score"] = max(diag["max_score"], score)
+        if depth > diag["depth"]:
+            diag.update(depth=depth, score=score, at=bar["time_key"][11:16])
+        if threshold is None or threshold <= 0:
+            return
+
+        if state.get("armed_at") is None:
+            state.update(peak=identity, peak_px=peak)
+            if depth >= threshold and score >= spec.get("min_score", self.card.rules["min_score"]):
+                state["armed_at"] = bar["time_key"]
+                state["armed_identity"] = identity
+                state["pin_low"] = low_leg
+            else:
+                return
+        else:
+            prev_pin_low = number(state.get("pin_low"))
+            state["pin_low"] = min(prev_pin_low if prev_pin_low is not None else low_leg, float(bar["low"]))
+
+        active_identity = state.get("armed_identity") or state.get("peak") or identity
+        pin_low = float(state["pin_low"])
+        prefix = f"pin:{sym}:{active_identity}"
+        arrival = prefix + ":arrived"
+        outside = (f"现在已过 {self.card.main_window[1]} 的主要时段，只当提示。"
+                   if not self.card.main_window[0] <= bar_at.strftime("%H:%M") <= self.card.main_window[1] else "")
+
+        if arrival not in self.state["sent"]:
+            good = {"仍在开盘价上方": "还在开盘价上方", "高开≥3%": "今天高开 3% 以上", "开盘30分钟后": "开盘已过半小时", "QQQ同期跌>0.4%": "大盘也一起在跌"}
+            reasons = "、".join(good[k] for k, v in pts.items() if v)
+            hist = ("历史：这种针（跌得够深、条件全齐），30 分钟内先弹 2% 的十次里约七次。" if score >= spec.get("best_score", self.card.rules["best_score"])
+                    else "历史：这种针等站回均线再接，十次里约五次先涨 2%，约两次先跌破针底，仓位放小。")
+            head = f"「投研闭环·试跑 · 剧本③」 {sym} 插针了：准备接（买 Call）" if is_v2_only else f"{sym} 插针了：准备接（买 Call）"
+            lines = [head,
+                     f"怎么做：先别进。等 1 分钟 K 线收盘重新站上 1 分钟 MA20 我再提醒「可以接」；进了之后针底 {pin_low:.2f} 跌破就走。",
+                     f"为什么：从最近高点 {peak:.2f} 最低跌到 {low_leg:.2f}，回落 {depth:.1%}，超过它平时一天的波动（{threshold:.1%}）"
                      + (f"，而且{reasons}。" if reasons else "。"), hist]
             if spec.get("no_catch_if"):
                 lines.append(f"盘前写的不接情况：{spec['no_catch_if']}")
@@ -1132,32 +1242,22 @@ class Engine:
                 lines.append(_format_cost_gate(cg))
             self.emit(arrival, at, lines, private=is_v2_only)
             self._record_trigger(arrival, at=at, sym=sym, playbook="③", rule_id=rule_id,
-                                 side="做多", kind="插针了", price=close, stop=low,
+                                 side="做多", kind="插针了", price=close, stop=round(pin_low, 4),
                                  cost_gate=cg, source=source_tag, card_ref=card_ref)
             return  # 确认必须来自之后的一根已收盘分钟线。
-        if (self.card.v2_active and state.get("confirmed_identity") == active_identity
-                and bar["time_key"] > (state.get("confirmed_at") or "")
-                and (prefix + ":broke") not in self.state["sent"]):
-            conf_low = number(state.get("confirmed_low"))
-            if conf_low is not None and (float(bar["low"]) <= conf_low or float(bar["close"]) < conf_low):
-                head = f"「投研闭环·试跑 · 剧本③」 {sym} 跌破针底 {conf_low:.2f}：止损出局" if is_v2_only else f"{sym} 跌破针底 {conf_low:.2f}：止损出局"
-                blines = [head, f"怎么做：针底 {conf_low:.2f} 已跌破，按纪律止损。"]
-                cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
-                self.emit(prefix + ":broke", at, blines, private=is_v2_only)
-                self._record_trigger(prefix + ":broke", at=at, sym=sym, playbook="③", rule_id=rule_id,
-                                     side="做多", kind="跌破针底", price=close, stop=conf_low,
-                                     cost_gate=cg, source=source_tag, card_ref=card_ref)
-                return
+
         period = int(self.card.rules["ma"])
-        closes = ((prior_closes or [])[-20:] + [float(b["close"]) for b in bars])[-period - 1:]
+        closes = ((prior_closes or [])[-period:] + [float(b["close"]) for b in bars])[-period - 1:]
         if bar["time_key"] <= state["armed_at"] or len(closes) < period + 1:
             return
         ma = sum(closes[-period:]) / period
         before = sum(closes[:-1]) / period
         if closes[-2] <= before and close > ma:
+            entry_px = round(close, 4)
+            stop_px = round(pin_low, 4)
             head = f"「投研闭环·试跑 · 剧本③」 {sym} 可以接了：1 分钟收盘站回 1 分钟 MA20 了" if is_v2_only else f"{sym} 可以接了：1 分钟收盘站回 1 分钟 MA20 了"
             lines = [head,
-                     f"怎么做：买当天到期、略虚值的 Call，进场价约 {close:.2f}；针底 {low:.2f} 跌破就走，{self.card.flat_by} 前全部了结。",
+                     f"怎么做：买当天到期、略虚值的 Call，进场价约 {close:.2f}；针底 {pin_low:.2f} 跌破就走，{self.card.flat_by} 前全部了结。",
                      f"为什么：这一分钟收在 {close:.2f}，重新站上了 1 分钟 MA20 {ma:.2f}。"]
             if spec.get("no_catch_if"):
                 lines.append(f"盘前写的不接情况：{spec['no_catch_if']}")
@@ -1166,12 +1266,13 @@ class Engine:
             cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
             if is_v2_only or spec.get("cost_gate_atr") is not None:
                 lines.append(_format_cost_gate(cg))
-            if self.emit(prefix + ":confirmed", at, lines, private=is_v2_only):
-                state["confirmed_at"] = bar["time_key"]
-                state["confirmed_low"] = low
-                state["confirmed_identity"] = active_identity
+            self.emit(prefix + ":confirmed", at, lines, private=is_v2_only)
+            state["confirmed_at"] = bar["time_key"]
+            state["confirmed_low"] = stop_px
+            state["confirmed_identity"] = active_identity
+            state["confirmed_prefix"] = prefix
             self._record_trigger(prefix + ":confirmed", at=at, sym=sym, playbook="③", rule_id=rule_id,
-                                 side="做多", kind="可以接", price=close, stop=low,
+                                 side="做多", kind="可以接", price=entry_px, stop=stop_px,
                                  cost_gate=cg, source=source_tag, card_ref=card_ref)
 
     def pin_level(self, at: datetime, spec: dict, bars: list[dict], state: dict,

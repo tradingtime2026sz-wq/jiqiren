@@ -490,30 +490,49 @@ def judge_playbook_entry(playbook, bars_until_now, day_ctx, cfg=None):
 # (f) Playbook ③ Engine.pin 30m rolling window deterministic alignment test
 # ---------------------------------------------------------------------------
 
-def test_playbook3_pin_uses_30m_rolling_peak_matching_spike_backtest():
-    """早盘 09:31 曾拉到 120，30 分钟后回落到 110 附近再温和波动时，不应拿 09:31 的全天高点算假插针。"""
-    c = a.Card(DAY, dict(a.PANIC), copy.deepcopy(a.PIN),
-               [dict(sym="TEST", side="Call", prev_close=100.0, pin_depth_pct=0.04, min_score=2, best_score=4)],
-               [], {"enabled": True}, ["09:30", "15:30"], "15:30", False)
-    sent = []
-    e = a.Engine(c, lambda ts, txt: sent.append(txt) or True, [])
+def test_playbook3_pin_uses_30m_rolling_peak_matching_spike_backtest(tmp_path, monkeypatch):
+    """v2 剧本③ 30 分钟滚动高点匹配 spike_backtest；未开启 v2 时保持 origin/main 全天高点口径。"""
+    monkeypatch.setattr(a, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(tmp_path / "v2"))
+    c_v2 = a.Card(
+        DAY, dict(a.PANIC), copy.deepcopy(a.PIN),
+        [dict(sym="TEST", side="Call", prev_close=100.0, pin_depth_pct=0.04, min_score=2, best_score=4,
+              source="v2", playbook="③")],
+        [], {"enabled": True}, ["09:30", "15:30"], "15:30", False,
+        v2_only_pins={"TEST"}, v2_active=True,
+    )
+    priv_sent = []
+    e = a.Engine(c_v2, lambda ts, txt: True, [], send_private=lambda ts, txt: priv_sent.append(txt) or True)
 
-    # Bar 0 (09:31): spike high=120, close=110 (not enough score/window yet or stays flat afterward)
+    # Bar 0 (09:31): spike high=120, close=110
     bars = [{"time_key": f"{DAY} 09:31:00", "open": 105.0, "high": 120.0, "low": 105.0, "close": 110.0, "volume": 1000}]
-    # Bars 1..35 (09:32..10:06): flat around 110..111 (30m peak after 10:02 is 111, depth vs 110 is ~0.9% < 4%)
+    # Bars 1..35 (09:32..10:06): flat around 110..111 (30m peak in [5:35] is 111, depth vs 109.5 is ~1.37% < 4%)
     for i in range(1, 36):
         tk = (at("09:31") + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S")
         bars.append({"time_key": tk, "open": 110.0, "high": 111.0, "low": 109.5, "close": 110.0, "volume": 1000})
 
-    # Only run Engine.pin at bar 35 (09:31 + 35m = 10:06): 30m rolling window is bars[5:36], peak=111 (not 120!)
-    e.pin(at("10:06"), c.pins[0], {"TEST": bars})
-    assert not sent
-    assert e.diagnostics["TEST"]["depth"] == pytest.approx(111.0 / 110.0 - 1.0)
+    # At bar 35 (10:06): 30m rolling window bars[5:35] has peak=111 (not 120!)
+    e.pin(at("10:06"), c_v2.pins[0], {"TEST": bars})
+    assert not priv_sent
+    assert e.diagnostics["TEST"]["depth"] == pytest.approx(111.0 / 109.5 - 1.0)
 
-    # Now drop >= 4% from the recent 30m peak (111 -> 106: 111/106 - 1 = 4.72% >= 4%), triggers arrival!
+    # Drop >= 4% from recent 30m peak (111 -> 105.5: 111/105.5 - 1 = 5.21% >= 4%), triggers v2 arrival!
     bars.append({"time_key": f"{DAY} 10:07:00", "open": 110.0, "high": 110.0, "low": 105.5, "close": 106.0, "volume": 1000})
-    e.pin(at("10:07"), c.pins[0], {"TEST": bars})
-    assert len(sent) == 1 and "插针了" in sent[0]
+    e.pin(at("10:07"), c_v2.pins[0], {"TEST": bars})
+    assert len(priv_sent) == 1 and "插针了" in priv_sent[0]
+
+    # Legacy mode (TOPIC_LOOP_V2_ROOT unset / v2_active=False): exact origin/main day-high behavior
+    monkeypatch.delenv("TOPIC_LOOP_V2_ROOT", raising=False)
+    c_legacy = a.Card(
+        DAY, dict(a.PANIC), copy.deepcopy(a.PIN),
+        [dict(sym="TEST", side="Call", prev_close=100.0, pin_depth_pct=0.04, min_score=2, best_score=4)],
+        [], {"enabled": True}, ["09:30", "15:30"], "15:30", False,
+    )
+    legacy_sent = []
+    e_leg = a.Engine(c_legacy, lambda ts, txt: legacy_sent.append(txt) or True, [])
+    e_leg.pin(at("10:06"), c_legacy.pins[0], {"TEST": bars[:-1]})
+    assert len(legacy_sent) == 1 and "120.00" in legacy_sent[0]
+    assert e_leg.diagnostics["TEST"]["depth"] == pytest.approx(120.0 / 110.0 - 1.0)
 
 
 def test_v2_only_playbook3_and_playbook7_route_to_private_dm_and_jsonl(tmp_path, monkeypatch):
@@ -603,19 +622,17 @@ _REAL_V2_ROOT = Path.home() / "Codes" / "research" / "topic-loop-mvp" / "v2"
 def test_integration_with_real_micro_ranker_judge_playbook_entry_and_pin_alignment(tmp_path, monkeypatch):
     monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
     monkeypatch.setattr(a, "DATA_DIR", tmp_path / "data")
-    # Mirror real micro_ranker into tmp v2_root (or point TOPIC_LOOP_V2_ROOT to real v2 while isolating watch/jsonl? Keep real v2 untouched!)
-    # Instead, set TOPIC_LOOP_V2_ROOT to real v2 ONLY for import check, or call _load_judge_playbook_entry directly!
     monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(_REAL_V2_ROOT))
     judge_fn = a._load_judge_playbook_entry()
     assert callable(judge_fn)
+    # Redirect TOPIC_LOOP_V2_ROOT to tmp_path so triggers_live.jsonl writes stay isolated from real v2/data
+    v2_tmp = tmp_path / "v2_isolated"
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(v2_tmp))
 
-    # Identical 1m bar stream (valid OHLC, no pin during 09:31..10:06): compare Engine.pin (③) vs micro_ranker.judge_playbook_entry("③", ...)
     bars = []
     for i in range(36):
         tk = (at("09:31") + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S")
         bars.append({"time_key": tk, "open": 109.5, "high": 111.0, "low": 109.5, "close": 110.0, "volume": 1000})
-    # Pin dip at bar 36 (10:07): close=106.0 >= open(109.5)? Wait: use open=106.0 on bar 0 so close=106.0 >= open, low=106.0 (depth 111/106-1=4.72% > 4%) -> wait: keep bars[0] low=106.0? No, then bars[0] has low=106!
-    # Use prev_close=105.0, bars[0] open=109.5 (gap +4.29% >= 3%), QQQ drops -0.5% at 10:07 (qqq_leg <= -0.004 -> +1 pt) so score = gap(1)+elapsed(1)+qqq(1) = 3 >= min_score(3)!
     bars_pin = bars + [
         {"time_key": f"{DAY} 10:07:00", "open": 110.0, "high": 110.0, "low": 105.0, "close": 106.0, "volume": 1000},
     ]
@@ -625,23 +642,231 @@ def test_integration_with_real_micro_ranker_judge_playbook_entry_and_pin_alignme
     qqq_closes = [500.0] * len(bars) + [497.0, 498.0]
     qqq_bars = _rth_bars(DAY, "09:31", qqq_closes)
 
-    c = a.Card(DAY, dict(a.PANIC), copy.deepcopy(a.PIN),
-               [dict(sym="TEST", side="Call", prev_close=105.0, pin_depth_pct=0.04, min_score=3, best_score=4)],
-               [], {"enabled": True}, ["09:30", "15:30"], "15:30", False)
-    sent = []
-    e = a.Engine(c, lambda ts, txt: sent.append(txt) or True, [])
+    _write_watch(
+        v2_tmp, DAY,
+        playbooks=[dict(sym="TEST", playbook="③", rule_id="M_L3_PIN_MA20_RECLAIM", side="做多", rank=1,
+                        prev_close=105.0, cost_gate_atr=1.3)],
+        pin_names=[dict(sym="TEST", side="Call", prev_close=105.0, pin_depth_pct=0.04, min_score=3, best_score=4, source="v2")],
+    )
+    c = a.load_card(DAY)
+    assert c.v2_active is True
+    assert "TEST" in c.v2_only_pins and c.pins[0]["source"] == "v2"
+
+    priv_sent = []
+    e = a.Engine(c, lambda ts, txt: True, [], send_private=lambda ts, txt: priv_sent.append(txt) or True)
     e.pin(at("10:06"), c.pins[0], {"TEST": bars, "QQQ": qqq_bars[:len(bars)]})
     res_pre = judge_fn("③", bars, {"prev_close": 105.0, "open": 109.5, "atr": 0.04, "qqq_bars": qqq_bars[:len(bars)], "prior_closes": []})
-    assert not sent and res_pre["state"] == "等确认" and res_pre["stop"] is None
+    assert not priv_sent and res_pre["state"] == "等确认" and res_pre["stop"] is None
 
     e.pin(at("10:07"), c.pins[0], {"TEST": bars_pin, "QQQ": qqq_bars[:len(bars_pin)]})
     res_arr = judge_fn("③", bars_pin, {"prev_close": 105.0, "open": 109.5, "atr": 0.04, "qqq_bars": qqq_bars[:len(bars_pin)], "prior_closes": []})
-    assert len(sent) == 1 and "插针了" in sent[0]
+    assert len(priv_sent) == 1 and "插针了" in priv_sent[0]
     assert res_arr["state"] == "等确认" and res_arr["stop"] == pytest.approx(105.0)
 
     e.pin(at("10:08"), c.pins[0], {"TEST": bars_reclaim, "QQQ": qqq_bars})
     res_conf = judge_fn("③", bars_reclaim, {"prev_close": 105.0, "open": 109.5, "atr": 0.04, "qqq_bars": qqq_bars, "prior_closes": []})
-    assert len(sent) == 2 and "可以接了" in sent[1]
+    assert len(priv_sent) == 2 and "可以接了" in priv_sent[1]
     assert res_conf["state"] == "可以做" and res_conf["entry_px"] == pytest.approx(110.8) and res_conf["stop"] == pytest.approx(105.0)
+
+
+def _step_pin_vs_judge(judge_fn, bars: list[dict], qqq_bars: list[dict], *,
+                       prev_close: float, atr: float, prior_closes: list[float],
+                       tmp_path: Path, monkeypatch) -> list[tuple[str, str, float | None, float | None]]:
+    """Run Engine._pin_v2 bar-by-bar and assert 100% minute-by-minute parity with judge_pin_entry."""
+    v2_tmp = tmp_path / f"v2_{len(bars)}_{prev_close}"
+    monkeypatch.setattr(a, "CARDS", tmp_path / "cards_step")
+    monkeypatch.setattr(a, "DATA_DIR", tmp_path / "data_step")
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(v2_tmp))
+    _write_watch(
+        v2_tmp, DAY,
+        playbooks=[dict(sym="TST", playbook="③", rule_id="M_L3_PIN_MA20_RECLAIM", side="做多", rank=1,
+                        prev_close=prev_close, cost_gate_atr=1.3)],
+        pin_names=[dict(sym="TST", side="Call", prev_close=prev_close, pin_depth_pct=atr, min_score=3, best_score=4, source="v2")],
+    )
+    card = a.load_card(DAY)
+    priv_sent = []
+    eng = a.Engine(card, lambda ts, txt: True, [], send_private=lambda ts, txt: priv_sent.append(txt) or True)
+    opening = float(bars[0]["open"])
+    timeline = []
+    for k in range(len(bars)):
+        prefix = bars[:k + 1]
+        q_prefix = qqq_bars[:k + 1]
+        bar_dt = datetime.fromisoformat(prefix[-1]["time_key"]).replace(tzinfo=a.ET)
+        eng.pin(bar_dt, card.pins[0], {"TST": prefix, "QQQ": q_prefix}, prior_closes)
+        res = judge_fn("③", prefix, {
+            "prev_close": prev_close, "open": opening, "atr": atr,
+            "qqq_bars": q_prefix, "prior_closes": prior_closes,
+        })
+
+        pin_state = eng.state["pins"].get("TST", {})
+        j_path = v2_tmp / "data" / str(DAY) / "triggers_live.jsonl"
+        j_rows = [json.loads(line) for line in j_path.read_text(encoding="utf-8").splitlines() if line.strip()] if j_path.is_file() else []
+        kinds = [r["kind"] for r in j_rows]
+
+        if res["state"] == "剧本破了":
+            assert "跌破针底" in kinds, f"missed broke at {prefix[-1]['time_key']}"
+            eng_state = "剧本破了"
+            eng_entry = round(float(j_rows[kinds.index("可以接")]["price"]), 4)
+            eng_stop = round(float(j_rows[kinds.index("跌破针底")]["stop"]), 4)
+        elif res["state"] == "可以做":
+            assert "可以接" in kinds and "跌破针底" not in kinds, f"mismatch confirm at {prefix[-1]['time_key']}"
+            eng_state = "可以做"
+            conf_row = j_rows[kinds.index("可以接")]
+            eng_entry = round(float(conf_row["price"]), 4)
+            eng_stop = round(float(conf_row["stop"]), 4)
+        else:
+            assert "可以接" not in kinds and "跌破针底" not in kinds
+            eng_state = "等确认"
+            eng_entry = None
+            eng_stop = round(float(pin_state["pin_low"]), 4) if pin_state.get("armed_at") is not None else None
+
+        assert (eng_state, eng_entry, eng_stop) == (res["state"], res["entry_px"], res["stop"]), (
+            f"bar {prefix[-1]['time_key']}: engine={(eng_state, eng_entry, eng_stop)} vs judge={(res['state'], res['entry_px'], res['stop'])}"
+        )
+        timeline.append((prefix[-1]["time_key"][11:16], eng_state, eng_entry, eng_stop))
+    return timeline
+
+
+@pytest.mark.skipif(not (_REAL_V2_ROOT / "intraday" / "micro_ranker.py").is_file(), reason="real v2 repo not present")
+def test_v2_playbook3_parity_across_challenger_cases_a_b_b2_c_and_qqq_boundary(tmp_path, monkeypatch):
+    """验证 v2 剧本③ 与 micro_ranker.judge_pin_entry 在 Standard、Cases A/B/B2/C、QQQ 边界与跌破针底上 100% 同口径。"""
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(_REAL_V2_ROOT))
+    judge_fn = a._load_judge_playbook_entry()
+    assert callable(judge_fn)
+
+    def mk_series(start_hm: str, rows: list[tuple[float, float, float, float]]) -> list[dict]:
+        t0 = at(start_hm)
+        return [
+            {
+                "time_key": (t0 + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S"),
+                "open": o, "high": h, "low": lo, "close": c, "volume": 1000,
+            }
+            for i, (o, h, lo, c) in enumerate(rows)
+        ]
+
+    # 1) Standard + post-confirmation 跌破针底 (:broke)
+    std_rows = [(106.6, 107.0, 106.5, 106.8)] + [(106.8, 107.2, 106.5, 107.0)] * 29 + [
+        (107.0, 108.0, 106.5, 107.5),   # 10:00 peak=108.0
+        (107.5, 107.5, 104.95, 105.2),  # 10:01 arm (108/104.95-1=2.91% >= 2%, score=4)
+        (105.2, 107.6, 105.1, 107.2),   # 10:02 reclaim MA20 (prior=107.0) -> confirm
+        (107.2, 107.2, 104.8, 105.0),   # 10:03 low <= 104.95 -> broke
+    ]
+    std_qqq = mk_series("09:30", [(500.0, 500.5, 499.5, 500.0)] * 31 + [(497.0, 497.5, 496.5, 497.0)] * 3)
+    tl_std = _step_pin_vs_judge(judge_fn, mk_series("09:30", std_rows), std_qqq,
+                                prev_close=100.0, atr=0.02, prior_closes=[107.0] * 20,
+                                tmp_path=tmp_path / "std", monkeypatch=monkeypatch)
+    assert tl_std[-3:] == [("10:01", "等确认", None, 104.95), ("10:02", "可以做", 107.2, 104.95), ("10:03", "剧本破了", 107.2, 104.95)]
+
+    # 2) Case A: Lower-wick pin bar (peak/low - 1 >= 2% while peak/close - 1 < 2%), plus exact QQQ == -0.4% boundary
+    case_a_rows = [(106.0, 107.2, 105.9, 107.0)] + [(107.0, 107.2, 106.8, 107.0)] * 28 + [
+        (107.0, 108.0, 106.8, 107.8),   # 09:59 peak=108.0
+        (107.8, 107.8, 105.0, 106.5),   # 10:00 wick low=105.0 (108/105-1=2.86%>=2%, close=106.5 -> 1.41%<2% <= MA20)
+        (106.5, 107.5, 106.4, 107.4),   # 10:01 reclaim MA20 (~107.0) -> confirm at 107.4, stop=105.0
+    ]
+    case_a_qqq = mk_series("09:30", [(500.0, 500.5, 499.5, 500.0)] * 30 + [(498.0, 498.5, 497.5, 498.0)] * 2)  # exact -0.004
+    tl_a = _step_pin_vs_judge(judge_fn, mk_series("09:30", case_a_rows), case_a_qqq,
+                              prev_close=102.0, atr=0.02, prior_closes=[106.8] * 20,
+                              tmp_path=tmp_path / "case_a", monkeypatch=monkeypatch)
+    assert tl_a[-2:] == [("10:00", "等确认", None, 105.0), ("10:01", "可以做", 107.4, 105.0)]
+
+    # 3) Case B & B2: Current bar prints 30m high & drops >= 1 ATR in same bar (peak window [p0:i] excludes i)
+    case_b_rows = [(104.0 + i * 0.1, 104.0 + i * 0.1, 103.9 + i * 0.1, 104.0 + i * 0.1) for i in range(31)] + [
+        (107.0, 110.0, 105.9, 106.0),   # 10:01 same-bar peak 110.0 + drop 105.9: [p0:i] peak is 107.0 -> 1.04% < 2% (does NOT arm)
+        (106.0, 107.5, 106.0, 106.1),   # 10:02 now [p0:i] peak is 110.0, low_leg=105.9 -> arms here (close 106.1 <= MA20)
+        (106.1, 107.8, 106.1, 107.6),   # 10:03 reclaim MA20 (~106.2) -> confirms at 10:03
+    ]
+    case_b_qqq = mk_series("09:30", [(500.0, 500.5, 499.5, 500.0)] * 31 + [(497.0, 497.5, 496.5, 497.0)] * 3)
+    tl_b = _step_pin_vs_judge(judge_fn, mk_series("09:30", case_b_rows), case_b_qqq,
+                              prev_close=100.0, atr=0.02, prior_closes=[107.2] * 20,
+                              tmp_path=tmp_path / "case_b", monkeypatch=monkeypatch)
+    assert tl_b[-3:] == [("10:01", "等确认", None, None), ("10:02", "等确认", None, 105.9), ("10:03", "可以做", 107.6, 105.9)]
+
+    case_b2_rows = [(104.0 + i * 0.1, 104.0 + i * 0.1, 103.9 + i * 0.1, 104.0 + i * 0.1) for i in range(31)] + [
+        (107.0, 110.0, 107.0, 107.2),   # 10:01 peak 110.0
+        (107.2, 107.5, 107.0, 107.4),   # 10:02 arms on 110/107 - 1 = 2.80% >= 2% with stop=107.0
+    ]
+    tl_b2 = _step_pin_vs_judge(judge_fn, mk_series("09:30", case_b2_rows), case_b_qqq[:33],
+                               prev_close=100.0, atr=0.02, prior_closes=[107.2] * 20,
+                               tmp_path=tmp_path / "case_b2", monkeypatch=monkeypatch)
+    assert tl_b2[-2:] == [("10:01", "等确认", None, None), ("10:02", "等确认", None, 107.0)]
+
+    # 4) Case C: New higher peak after arming, before MA20 reclaim -> keeps armed_at & confirms on MA20 cross
+    case_c_rows = [(114.0, 114.5, 113.5, 114.0)] * 24 + [(106.8, 108.0, 106.5, 107.0)] * 8 + [
+        (107.0, 107.0, 105.0, 105.5),   # 10:02 arms (108/105-1 = 2.86% >= 2%, pin_low=105.0)
+        (105.5, 109.05, 105.4, 109.0),  # 10:03 new higher peak 109.05 while below MA20 (~110.9) -> stays armed!
+        (109.0, 113.0, 108.9, 112.5),   # 10:04 crosses above MA20 -> confirms at 112.5 with stop=105.0
+    ]
+    case_c_qqq = mk_series("09:30", [(500.0, 500.5, 499.5, 500.0)] * 32 + [(497.0, 497.5, 496.5, 497.0)] * 3)
+    tl_c = _step_pin_vs_judge(judge_fn, mk_series("09:30", case_c_rows), case_c_qqq,
+                              prev_close=110.0, atr=0.02, prior_closes=[112.0] * 20,
+                              tmp_path=tmp_path / "case_c", monkeypatch=monkeypatch)
+    assert tl_c[-3:] == [("10:02", "等确认", None, 105.0), ("10:03", "等确认", None, 105.0), ("10:04", "可以做", 112.5, 105.0)]
+
+
+def test_legacy_pin_matches_origin_main_when_v2_unset_or_odte_target(tmp_path, monkeypatch):
+    """Iron Rule 2: 未设 TOPIC_LOOP_V2_ROOT（或 odte.json 传统标的）时，Engine.pin 行为与 origin/main (63ebe5b) 一字不差。"""
+    monkeypatch.delenv("TOPIC_LOOP_V2_ROOT", raising=False)
+    monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
+    monkeypatch.setattr(a, "DATA_DIR", tmp_path / "data")
+    _write_odte(tmp_path / "cards", DAY, [
+        dict(sym="ODTE", side="Call", prev_close=102.0, pin_depth_pct=0.02, min_score=3, best_score=4)
+    ])
+    card = a.load_card(DAY)
+    assert card.v2_active is False
+
+    def mk_series(rows):
+        t0 = at("09:30")
+        return [
+            {"time_key": (t0 + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S"),
+             "open": o, "high": h, "low": lo, "close": c, "volume": 1000}
+            for i, (o, h, lo, c) in enumerate(rows)
+        ]
+
+    # Case A wick-only: origin/main uses peak/close - 1 (108/106.5 - 1 = 1.41% < 2%), so legacy does NOT arm
+    wick_bars = mk_series([(106.0, 107.2, 105.9, 107.0)] + [(107.0, 107.2, 106.8, 107.0)] * 28 + [
+        (107.0, 108.0, 106.8, 107.8),
+        (107.8, 107.8, 105.0, 106.5),
+    ])
+    qqq_bars = mk_series([(500.0, 500.5, 499.5, 500.0)] * 30 + [(497.0, 497.5, 496.5, 497.0)])
+    sent_a = []
+    e_a = a.Engine(card, lambda ts, txt: sent_a.append(txt) or True, [])
+    for k in range(len(wick_bars)):
+        e_a.pin(datetime.fromisoformat(wick_bars[k]["time_key"]).replace(tzinfo=a.ET),
+                card.pins[0], {"ODTE": wick_bars[:k + 1], "QQQ": qqq_bars[:k + 1]})
+    assert not sent_a and e_a.state["pins"]["ODTE"].get("armed_at") is None
+
+    # Case C new peak while armed: origin/main resets armed_at=None when peak identity changes
+    c_bars = mk_series([(106.8, 108.0, 106.5, 107.0)] * 32 + [
+        (107.0, 107.0, 105.0, 105.5),   # close 105.5 -> 108/105.5 - 1 = 2.37% >= 2% -> arms
+        (105.5, 109.05, 105.4, 109.0),  # new peak 109.05 -> origin/main resets armed_at=None!
+    ])
+    qqq_c = mk_series([(500.0, 500.5, 499.5, 500.0)] * 32 + [(497.0, 497.5, 496.5, 497.0)] * 2)
+    sent_c = []
+    e_c = a.Engine(card, lambda ts, txt: sent_c.append(txt) or True, [])
+    for k in range(len(c_bars)):
+        e_c.pin(datetime.fromisoformat(c_bars[k]["time_key"]).replace(tzinfo=a.ET),
+                card.pins[0], {"ODTE": c_bars[:k + 1], "QQQ": qqq_c[:k + 1]}, [112.0] * 20)
+    assert len(sent_c) == 1 and "插针了" in sent_c[0]
+    assert e_c.state["pins"]["ODTE"].get("armed_at") is None
+
+    # Mixed mode: TOPIC_LOOP_V2_ROOT active with odte target ODTE + v2 target V2PIN:
+    # ODTE stays on exact origin/main logic while V2PIN uses aligned _pin_v2!
+    v2_root = tmp_path / "v2_mix"
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(v2_root))
+    _write_watch(
+        v2_root, DAY,
+        playbooks=[dict(sym="V2PIN", playbook="③", rule_id="M_L3_PIN_MA20_RECLAIM", side="做多", rank=1,
+                        prev_close=103.5, cost_gate_atr=1.3)],
+        pin_names=[dict(sym="V2PIN", side="Call", prev_close=103.5, pin_depth_pct=0.02, min_score=3, best_score=4, source="v2")],
+    )
+    mixed_card = a.load_card(DAY)
+    grp_mix, prv_mix = [], []
+    e_mix = a.Engine(mixed_card, lambda ts, txt: grp_mix.append(txt) or True, [],
+                     send_private=lambda ts, txt: prv_mix.append(txt) or True)
+    for k in range(len(wick_bars)):
+        dt_k = datetime.fromisoformat(wick_bars[k]["time_key"]).replace(tzinfo=a.ET)
+        e_mix.step(dt_k, {}, {"ODTE": wick_bars[:k + 1], "V2PIN": wick_bars[:k + 1], "QQQ": qqq_bars[:k + 1]})
+    assert not grp_mix  # ODTE legacy ignored wick-only bar
+    assert len(prv_mix) == 1 and "V2PIN 插针了" in prv_mix[0]  # V2PIN caught wick-only bar!
 
 
