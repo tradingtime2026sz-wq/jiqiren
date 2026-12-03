@@ -6,14 +6,16 @@
 from __future__ import annotations
 
 import csv
+import importlib
 import io
 import json
 import math
 import os
 import re
 import socket
+import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib import parse, request
@@ -166,8 +168,86 @@ def ratio(current, previous) -> float | None:
     return a / b - 1 if a is not None and b is not None and b > 0 else None
 
 
-def symbols_pool() -> list[str]:
-    return sorted(p.name for p in MINUTES.iterdir() if p.is_dir() and p.name not in {"QQQ", "VIXY"}) if MINUTES.exists() else []
+def symbols_pool(minutes_dir: Path | None = None) -> list[str]:
+    base = minutes_dir or MINUTES
+    return sorted(p.name for p in base.iterdir() if p.is_dir() and p.name not in {"QQQ", "VIXY"}) if base.exists() else []
+
+
+def _v2_root() -> Path | None:
+    raw = os.environ.get("TOPIC_LOOP_V2_ROOT", "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def _watch_path(day: date) -> Path | None:
+    root = _v2_root()
+    return (root / "data" / str(day) / "watch.json") if root is not None else None
+
+
+def watch_mtime(day: date) -> float | None:
+    """当天 v2 watch.json 的改动时间；未开启或没有文件返回 None。"""
+    path = _watch_path(day)
+    if path is None:
+        return None
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _load_judge_playbook_entry():
+    root = _v2_root()
+    if root is None:
+        return None
+    target = root / "intraday" / "micro_ranker.py"
+    if not target.is_file():
+        log(f"无法导入 intraday.micro_ranker.judge_playbook_entry：缺少 {target}")
+        return None
+    resolved = str(root.resolve())
+    existing = sys.modules.get("intraday.micro_ranker")
+    if existing is not None:
+        mod_file = getattr(existing, "__file__", None)
+        if mod_file and str(Path(mod_file).resolve()).startswith(resolved):
+            fn = getattr(existing, "judge_playbook_entry", None)
+            return fn if callable(fn) else None
+        for name in list(sys.modules):
+            if name == "intraday" or name.startswith("intraday."):
+                sys.modules.pop(name, None)
+    if resolved not in sys.path:
+        sys.path.insert(0, resolved)
+    elif sys.path[0] != resolved:
+        sys.path.remove(resolved)
+        sys.path.insert(0, resolved)
+    try:
+        mod = importlib.import_module("intraday.micro_ranker")
+        fn = getattr(mod, "judge_playbook_entry", None)
+        if not callable(fn):
+            log("intraday.micro_ranker 缺少 judge_playbook_entry，跳过 ①②④⑤⑥ 剧本判定")
+            return None
+        return fn
+    except Exception as exc:  # noqa: BLE001
+        log(f"无法导入 intraday.micro_ranker.judge_playbook_entry：{type(exc).__name__}: {exc}")
+        return None
+
+
+def _append_trigger_jsonl(day: date, record: dict) -> None:
+    root = _v2_root()
+    if root is None:
+        return
+    path = root / "data" / str(day) / "triggers_live.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _format_cost_gate(cost_gate: dict) -> str:
+    gate = number(cost_gate.get("gate"))
+    st = number(cost_gate.get("straddle"))
+    verdict = cost_gate.get("是否过门", "没取到")
+    if st is None:
+        return f"跨式成本门：没取到（门 {gate:.2f}R）" if gate is not None else "跨式成本门：没取到"
+    if gate is not None:
+        return f"跨式成本门：{st:.2f}R / 门 {gate:.2f}R（{verdict}）"
+    return f"跨式成本门：{st:.2f}R（{verdict}）"
 
 
 def parse_pins(value: str | None) -> list[dict] | None:
@@ -198,10 +278,19 @@ class Card:
     flat_by: str
     missing: bool
     ret5: float | None = None
+    v2_playbooks: list[dict] = field(default_factory=list)
+    v2_only_pins: set[str] = field(default_factory=set)
+    v2_only_underlyings: set[str] = field(default_factory=set)
+    v2_k1m_syms: list[str] = field(default_factory=list)
+    v2_panic_meta: dict[str, dict] = field(default_factory=dict)
+    v2_active: bool = False
+    odte_qqq_close: float | None = None
+    watch_invalid: bool = False
 
 
 def load_card(day: date, manual: list[dict] | None = None, source: Path | None = None) -> Card:
     path = source or CARDS / str(day) / "odte.json"   # source：收盘对账回放用留底那版卡
+    raw = {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         data = raw.get("intraday_alerts")
@@ -218,6 +307,10 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
     except (OSError, ValueError, AttributeError):
         data = {}
     missing = not data
+    odte_qqq_close = None
+    weather = raw.get("weather") if isinstance(raw, dict) else None
+    if isinstance(weather, dict) and weather.get("plan_day") == str(day):
+        odte_qqq_close = number(weather.get("qqq_close"))
     panic = {**PANIC, **data.get("panic_put", {})}
     catch = data.get("pin_catch", {})
     rules = {**PIN, **catch.get("rules", {})}
@@ -234,17 +327,164 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
         if str(s).strip() and str(s).upper() not in INDEX_NO_TRADE
     ))
     default_flat = default_flat_by(day)
-    return Card(day, panic, rules, pins, underlyings,
-                panic.get("premarket") or {}, session.get("main_window", ["09:30", "10:30"]),
-                min(session.get("flat_by", default_flat), default_flat), missing)
+
+    watch_data = None
+    watch_invalid = False
+    wp = _watch_path(day)
+    if wp is not None and wp.exists():
+        try:
+            w_raw = json.loads(wp.read_text(encoding="utf-8"))
+            if isinstance(w_raw, dict) and w_raw.get("schema") == "odte-intraday-alerts.v1":
+                watch_data = w_raw
+            else:
+                watch_invalid = True
+        except (OSError, ValueError):
+            watch_invalid = True
+
+    if watch_data is None:
+        return Card(day, panic, rules, pins, underlyings,
+                    panic.get("premarket") or {}, session.get("main_window", ["09:30", "10:30"]),
+                    min(session.get("flat_by", default_flat), default_flat), missing,
+                    odte_qqq_close=odte_qqq_close, watch_invalid=watch_invalid)
+
+    w_panic = watch_data.get("panic_put") if isinstance(watch_data.get("panic_put"), dict) else {}
+    w_catch = watch_data.get("pin_catch") if isinstance(watch_data.get("pin_catch"), dict) else {}
+    w_sess = watch_data.get("session") if isinstance(watch_data.get("session"), dict) else {}
+    if missing:
+        panic = {**PANIC, **w_panic}
+        rules = {**PIN, **(w_catch.get("rules") or {})}
+        if w_sess:
+            session = w_sess
+    elif not panic.get("premarket") and isinstance(w_panic.get("premarket"), dict):
+        panic = {**panic, "premarket": w_panic["premarket"]}
+
+    odte_pin_syms = {p["sym"] for p in pins}
+    odte_all_syms = odte_pin_syms | set(underlyings)
+    k1m_syms = {"QQQ"} | odte_pin_syms
+    w_pin_by_sym = {}
+    for p in (w_catch.get("names") or []):
+        if isinstance(p, dict) and p.get("sym") and p.get("side", "Call") == "Call":
+            s_u = str(p["sym"]).upper().strip()
+            if s_u and s_u not in INDEX_NO_TRADE:
+                w_pin_by_sym[s_u] = p
+
+    raw_playbooks = [p for p in (watch_data.get("playbooks") or []) if isinstance(p, dict) and p.get("sym")]
+    indexed_playbooks = sorted(
+        enumerate(raw_playbooks),
+        key=lambda kv: (number(kv[1].get("rank")) if number(kv[1].get("rank")) is not None else 9999.0, kv[0]),
+    )
+    v2_playbooks: list[dict] = []
+    v2_only_pins: set[str] = set()
+    v2_only_underlyings: set[str] = set()
+    v2_panic_meta: dict[str, dict] = {}
+    v2_card_refs: dict[str, dict] = {}
+    seen_v2_pb: set[tuple[str, str]] = set()
+
+    for _, pb in indexed_playbooks:
+        sym = str(pb.get("sym") or "").upper().strip()
+        pb_code = str(pb.get("playbook") or "").strip()
+        if not sym or sym in INDEX_NO_TRADE:
+            continue
+        if sym not in k1m_syms:
+            if len(k1m_syms) >= 12:
+                log(f"v2 盯盘超额没盯（已达 12 只上限）：{sym}（{pb_code}）")
+                continue
+            k1m_syms.add(sym)
+        card_ref = pb.get("card_ref") if isinstance(pb.get("card_ref"), dict) else {}
+        v2_card_refs[sym] = card_ref
+        if pb_code == "③":
+            if sym not in odte_pin_syms and not any(p["sym"] == sym for p in pins):
+                w_pin = dict(w_pin_by_sym.get(sym) or {"sym": sym, "side": "Call", "pin_depth_pct": None})
+                w_pin["sym"] = sym
+                w_pin.setdefault("side", "Call")
+                w_pin["source"] = "v2"
+                w_pin["playbook"] = "③"
+                w_pin["rule_id"] = pb.get("rule_id") or "spike.pin_catch"
+                w_pin["cost_gate_atr"] = number(pb.get("cost_gate_atr"))
+                w_pin["card_ref"] = card_ref
+                if number(pb.get("prev_close")) is not None and number(w_pin.get("prev_close")) is None:
+                    w_pin["prev_close"] = number(pb.get("prev_close"))
+                pins.append(w_pin)
+                if sym not in odte_all_syms:
+                    v2_only_pins.add(sym)
+        elif pb_code == "⑦":
+            if sym not in underlyings:
+                underlyings.append(sym)
+            if sym not in odte_all_syms:
+                v2_only_underlyings.add(sym)
+            v2_panic_meta[sym] = {
+                "rule_id": pb.get("rule_id") or "panic.two_stage",
+                "cost_gate_atr": number(pb.get("cost_gate_atr")),
+                "card_ref": card_ref,
+            }
+        elif pb_code in ("①", "②", "④", "⑤", "⑥"):
+            if (sym, pb_code) in seen_v2_pb:
+                continue
+            seen_v2_pb.add((sym, pb_code))
+            entry = dict(pb)
+            entry["sym"] = sym
+            entry["playbook"] = pb_code
+            entry["source"] = "v2"
+            entry["cost_gate_atr"] = number(pb.get("cost_gate_atr"))
+            entry["card_ref"] = card_ref
+            v2_playbooks.append(entry)
+
+    for sym, w_pin in w_pin_by_sym.items():
+        if any(p["sym"] == sym for p in pins):
+            continue
+        if sym not in k1m_syms:
+            if len(k1m_syms) >= 12:
+                log(f"v2 接针超额没盯（已达 12 只上限）：{sym}")
+                continue
+            k1m_syms.add(sym)
+        wp_copy = dict(w_pin)
+        wp_copy["sym"] = sym
+        wp_copy.setdefault("side", "Call")
+        wp_copy["source"] = "v2"
+        wp_copy.setdefault("playbook", "③")
+        wp_copy.setdefault("rule_id", "spike.pin_catch")
+        pins.append(wp_copy)
+        if sym not in odte_all_syms:
+            v2_only_pins.add(sym)
+
+    for raw_u in (w_panic.get("underlyings") or []):
+        sym = str(raw_u).upper().strip()
+        if not sym or sym in INDEX_NO_TRADE:
+            continue
+        if sym not in underlyings:
+            underlyings.append(sym)
+        if sym not in odte_all_syms:
+            v2_only_underlyings.add(sym)
+        v2_panic_meta.setdefault(sym, {
+            "rule_id": "panic.two_stage",
+            "cost_gate_atr": None,
+            "card_ref": v2_card_refs.get(sym, {}),
+        })
+
+    return Card(
+        day, panic, rules, pins, underlyings,
+        panic.get("premarket") or {}, session.get("main_window", ["09:30", "10:30"]),
+        min(session.get("flat_by", default_flat), default_flat), missing,
+        v2_playbooks=v2_playbooks,
+        v2_only_pins=v2_only_pins,
+        v2_only_underlyings=v2_only_underlyings,
+        v2_k1m_syms=sorted(k1m_syms),
+        v2_panic_meta=v2_panic_meta,
+        v2_active=True,
+        odte_qqq_close=odte_qqq_close,
+        watch_invalid=False,
+    )
 
 
 def daily_context(card: Card) -> dict[str, list[dict]]:
     """只读 Prices 日线缓存；提醒器永不消耗历史 K 线额度，也不读取当天日线。"""
     prices = Prices(use_futu=False)
     daily = {}
+    syms = {"QQQ", "VIXY", *(p["sym"] for p in card.pins)}
+    if card.v2_playbooks:
+        syms.update(pb["sym"] for pb in card.v2_playbooks)
     try:
-        for sym in {"QQQ", "VIXY", *(p["sym"] for p in card.pins)}:
+        for sym in syms:
             prices.ensure_daily(sym, card.day - timedelta(days=60), card.day - timedelta(days=1))
             daily[sym] = sorted((r for r in prices.daily(sym) if r["time_key"][:10] < str(card.day)),
                                 key=lambda r: r["time_key"])
@@ -264,6 +504,14 @@ def daily_context(card: Card) -> dict[str, list[dict]]:
             pin["pin_depth_pct"] = sum(ranges) / 14
         pin.setdefault("min_score", card.rules["min_score"])
         pin.setdefault("best_score", card.rules["best_score"])
+    for pb in card.v2_playbooks:
+        rows = daily.get(pb["sym"], [])
+        if number(pb.get("prev_close")) is None and rows:
+            pb["prev_close"] = float(rows[-1]["close"])
+        if number(pb.get("atr")) is None and len(rows) >= 15:
+            ranges = [(float(rows[i]["high"]) - float(rows[i]["low"])) / float(rows[i - 1]["close"])
+                      for i in range(len(rows) - 14, len(rows))]
+            pb["atr"] = sum(ranges) / 14
     return daily
 
 
@@ -291,28 +539,56 @@ def refresh_card(engine: "Engine", day: date, at: datetime, mtime: float) -> boo
         log(f"日内卡重读失败，继续用旧卡：{type(exc).__name__}: {exc}")
         return False
     old = engine.card
-    if new.missing and not old.missing:
+    if new.watch_invalid and old.v2_active:
+        log("v2 盯盘单重读：watch.json 读不出有效字段，继续用旧卡")
+        return False
+    if new.missing and not old.missing and not new.v2_active:
         log("日内卡重读：新文件读不出 intraday_alerts，继续用旧卡")
         return False
-    old_pins, new_pins = {p["sym"] for p in old.pins}, {p["sym"] for p in new.pins}
+    old_odte_pins = {p["sym"] for p in old.pins if p["sym"] not in old.v2_only_pins}
+    new_odte_pins = {p["sym"] for p in new.pins if p["sym"] not in new.v2_only_pins}
+    old_odte_u = set(old.underlyings) - old.v2_only_underlyings
+    new_odte_u = set(new.underlyings) - new.v2_only_underlyings
+    old_all_subs = set(old.v2_k1m_syms) if old.v2_active else ({"QQQ"} | {p["sym"] for p in old.pins})
+    new_all_subs = set(new.v2_k1m_syms) if new.v2_active else ({"QQQ"} | {p["sym"] for p in new.pins})
+    old_v2_pbs = {(pb["sym"], pb["playbook"]) for pb in old.v2_playbooks}
+    new_v2_pbs = {(pb["sym"], pb["playbook"]) for pb in new.v2_playbooks}
+
     engine.card = new
-    if old_pins == new_pins and set(old.underlyings) == set(new.underlyings):
+    odte_changed = (old_odte_pins != new_odte_pins) or (old_odte_u != new_odte_u)
+    v2_changed = (
+        old_all_subs != new_all_subs
+        or old.v2_only_pins != new.v2_only_pins
+        or old.v2_only_underlyings != new.v2_only_underlyings
+        or old_v2_pbs != new_v2_pbs
+    )
+    if not odte_changed and not v2_changed:
         log("日内卡重读：名单没变，只换阈值")
         return False
-    gone, added = sorted(old_pins - new_pins), sorted(new_pins - old_pins)
+
+    gone_pins = sorted({p["sym"] for p in old.pins} - {p["sym"] for p in new.pins})
+    gone_pbs = sorted({pb["sym"] for pb in old.v2_playbooks} - {pb["sym"] for pb in new.v2_playbooks})
     for key in list(engine.state["pending"]):
-        if key.startswith("pin:") and key.split(":")[1] in gone:
+        if key.startswith("pin:") and key.split(":")[1] in gone_pins:
             engine.state["pending"].pop(key)
-    lines = ["日内卡更新了（改判后重画），我按新卡盯"]
-    if gone:
-        lines.append(f"不再盯接针：{'、'.join(gone)}。之前说过的「插针了 / 可以接」对这几只不再提醒。")
-    if added:
-        lines.append(f"新增盯接针：{'、'.join(added)}。")
-    if set(old.underlyings) != set(new.underlyings):
-        lines.append(f"恐慌 Put 的标的现在是：{'、'.join(new.underlyings)}。")
-    engine.emit(f"reload:{int(mtime)}", at, lines)
+        elif key.startswith("pb:") and key.split(":")[1] in gone_pbs:
+            engine.state["pending"].pop(key)
+
+    if odte_changed:
+        gone, added = sorted(old_odte_pins - new_odte_pins), sorted(new_odte_pins - old_odte_pins)
+        lines = ["日内卡更新了（改判后重画），我按新卡盯"]
+        if gone:
+            lines.append(f"不再盯接针：{'、'.join(gone)}。之前说过的「插针了 / 可以接」对这几只不再提醒。")
+        if added:
+            lines.append(f"新增盯接针：{'、'.join(added)}。")
+        if old_odte_u != new_odte_u:
+            lines.append(f"恐慌 Put 的标的现在是：{'、'.join(sorted(new_odte_u))}。")
+        engine.emit(f"reload:{int(mtime)}", at, lines)
+    if v2_changed:
+        log(f"v2 盯盘单重读：订阅 {sorted(old_all_subs)} → {sorted(new_all_subs)}")
     engine.save()
-    log(f"日内卡重读：接针 {sorted(old_pins)} → {sorted(new_pins)}")
+    if odte_changed:
+        log(f"日内卡重读：接针 {sorted(old_odte_pins)} → {sorted(new_odte_pins)}")
     return True
 
 
@@ -320,28 +596,32 @@ class Telegram:
     def __init__(self, dry: bool):
         self.dry = dry
         self._key, self._destinations = "", []
+        self._private_destinations: list[str] = []
         if not dry:
             try:
                 self._key = (Path.home() / ".config/telegram/bot_token").read_text().strip()
                 # 一行一个目的地：正数 = 私聊，负数或 @ 开头 = 群/频道。
-                # WQ 2026-10-24 定：盘中提醒只发群，不发私聊——所以只取群/频道那几行。
+                # WQ 2026-10-24 定：盘中提醒只发群，不发私聊——所以只取群/频道那几行；
+                # v2 投研闭环试跑私聊另存在 _private_destinations（scripts/tg_send.py:28 同口径）。
                 rows = [x.strip() for x in (Path.home() / ".config/telegram/chat_id").read_text().splitlines()
                         if x.strip() and not x.strip().startswith("#")]
                 self._destinations = [x for x in rows if x.startswith(("-", "@"))]
+                self._private_destinations = [x for x in rows if not x.startswith(("-", "@"))][:1]
                 if rows and not self._destinations:
                     log("chat_id 里没有群/频道，盘中提醒不会发出（按 WQ 要求不发私聊）")
             except OSError:
                 log("Telegram 配置文件缺失或不可读，只记录提醒")
 
-    def send(self, at: datetime, message: str) -> bool:
+    def _post(self, dests: list[str], at: datetime, message: str, *, label: str = "") -> bool:
         if self.dry:
-            print(f"[{at:%Y-%m-%d %H:%M} 美东]\n{message}", flush=True)
+            tag = f" {label}" if label else ""
+            print(f"[{at:%Y-%m-%d %H:%M} 美东{tag}]\n{message}", flush=True)
             return True
         log(message.replace("\n", " | "))
-        if not self._key or not self._destinations:
+        if not self._key or not dests:
             return False
         ok_all = True
-        for dest in self._destinations:
+        for dest in dests:
             try:
                 body = parse.urlencode({"chat" + "_id": dest, "text": message}).encode()
                 req = request.Request(f"https://api.telegram.org/bot{self._key}/sendMessage", data=body, method="POST")
@@ -355,11 +635,25 @@ class Telegram:
                 ok_all = False
         return ok_all
 
+    def send(self, at: datetime, message: str) -> bool:
+        return self._post(self._destinations, at, message)
+
+    def send_private(self, at: datetime, message: str) -> bool:
+        return self._post(self._private_destinations, at, message, label="· 私聊")
+
 
 class Engine:
     """快照负责恐慌，已收盘分钟线负责接针；状态只在真实推送时落盘。"""
-    def __init__(self, card: Card, send, pool: list[str], persistent: bool = False, note=None):
+    def __init__(self, card: Card, send, pool: list[str], persistent: bool = False, note=None,
+                 send_private=None, straddle_lookup=None):
         self.card, self.send, self.pool = card, send, pool
+        if send_private is not None:
+            self.send_private = send_private
+        elif hasattr(getattr(send, "__self__", None), "send_private"):
+            self.send_private = send.__self__.send_private
+        else:
+            self.send_private = send
+        self.straddle_lookup = straddle_lookup
         self.note = note or log   # 只留底、不发群的话写到哪（实盘写日志，试跑和回放打印）
         self.path = DATA_DIR / "raw" / f"alerts_state_{card.day}.json" if persistent else None
         self.state = {"date": str(card.day), "sent": [], "pins": {}, "vixy": [], "pending": {}}
@@ -373,6 +667,8 @@ class Engine:
         self.count = 0
         self.diagnostics = {}
         self.vix: dict = {}
+        self._judge_fn = None
+        self._judge_checked = False
 
     def update_vix(self, info: dict | None) -> None:
         if info:
@@ -385,14 +681,69 @@ class Engine:
             temp.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
             temp.replace(self.path)
 
-    def emit(self, key: str, at: datetime, lines: list[str]) -> bool:
+    def _get_judge_fn(self):
+        if not self._judge_checked:
+            self._judge_checked = True
+            self._judge_fn = _load_judge_playbook_entry()
+        return self._judge_fn
+
+    def _eval_cost_gate(self, sym: str, spot: float | None, atr: float | None,
+                        gate: float | None, today: date) -> dict:
+        gate_val = number(gate)
+        if self.straddle_lookup is None or spot is None or spot <= 0 or atr is None or atr <= 0:
+            return {"straddle": None, "gate": gate_val, "是否过门": "没取到"}
+        try:
+            st_dollars = number(self.straddle_lookup(sym, spot, today))
+        except Exception:  # noqa: BLE001
+            st_dollars = None
+        if st_dollars is None or st_dollars <= 0:
+            return {"straddle": None, "gate": gate_val, "是否过门": "没取到"}
+        st_atr = round((st_dollars / spot) / atr, 4)
+        verdict = ("过门" if st_atr <= gate_val else "超门") if gate_val is not None else "没取到"
+        return {"straddle": st_atr, "gate": gate_val, "是否过门": verdict}
+
+    def _record_trigger(self, dedup_key: str, *, at: datetime, sym: str, playbook: str,
+                        rule_id: str, side: str, kind: str, price: float | None,
+                        stop: float | None, cost_gate: dict, source: str, card_ref: dict) -> None:
+        if not self.card.v2_active:
+            return
+        jsonl_sent = self.state.setdefault("jsonl_sent", [])
+        if dedup_key in jsonl_sent:
+            return
+        jsonl_sent.append(dedup_key)
+        if kind != "当天没触发":
+            trig = self.state.setdefault("triggered", [])
+            tag = f"{sym}:{playbook}"
+            if tag not in trig:
+                trig.append(tag)
+            if sym not in trig:
+                trig.append(sym)
+        _append_trigger_jsonl(self.card.day, {
+            "at": at.isoformat(),
+            "sym": sym,
+            "playbook": playbook,
+            "rule_id": rule_id,
+            "side": side,
+            "kind": kind,
+            "price": price,
+            "stop": stop,
+            "cost_gate": cost_gate,
+            "source": source,
+            "card_ref": card_ref,
+        })
+
+    def emit(self, key: str, at: datetime, lines: list[str], *, private: bool = False) -> bool:
         if key in self.state["sent"]:
             return False
         # 原话保留内容，换行折叠为一个事实。
         message = "\n".join(" ".join(str(s).splitlines()) for s in lines)
-        self.state["pending"][key] = {"at": at.isoformat(), "lines": lines}
+        pending_entry: dict = {"at": at.isoformat(), "lines": lines}
+        if private:
+            pending_entry["private"] = True
+        self.state["pending"][key] = pending_entry
         self.save()
-        if self.send(at, message):
+        sender = self.send_private if private else self.send
+        if sender(at, message):
             self.state["sent"].append(key)
             self.state["pending"].pop(key, None)
             self.count += key != "startup"
@@ -456,21 +807,23 @@ class Engine:
              prior_closes: dict[str, list[float]] | None = None) -> None:
         hm = at.strftime("%H:%M")
         for key, item in list(self.state["pending"].items()):
-            if key.startswith("pin:") and not "09:30" <= hm <= self.card.flat_by:
+            if (key.startswith("pin:") or key.startswith("pb:")) and not "09:30" <= hm <= self.card.flat_by:
                 self.state["pending"].pop(key)
                 continue
-            if key in {"panic_weak", "panic_strong"}:
+            if key in {"panic_weak", "panic_strong", "v2:panic_weak", "v2:panic_strong"}:
                 v, q = quotes.get("VIXY", {}), quotes.get("QQQ", {})
                 change = ratio(v.get("last_price"), v.get("prev_close_price"))
                 qchange = ratio(q.get("last_price"), q.get("prev_close_price"))
                 if change is None or qchange is None:
                     continue
+                strong_key = "v2:panic_strong" if key.startswith("v2:") else "panic_strong"
+                weak_key = "v2:panic_weak" if key.startswith("v2:") else "panic_weak"
                 if (not "09:45" <= hm <= "15:00" or self.card.premarket.get("enabled") is False
                         or not VIXY_TRIGGER - 1e-12 <= change < VIXY_TRIGGER_MAX - 1e-12 or qchange >= 0
-                        or (key == "panic_weak" and "panic_strong" in self.state["sent"])):
+                        or (key == weak_key and strong_key in self.state["sent"])):
                     self.state["pending"].pop(key)
                     continue
-            self.emit(key, datetime.fromisoformat(item["at"]), item["lines"])
+            self.emit(key, datetime.fromisoformat(item["at"]), item["lines"], private=bool(item.get("private")))
         v = number(quotes.get("VIXY", {}).get("last_price"))
         if v is not None and v > 0:
             stamp = at.isoformat()
@@ -479,16 +832,116 @@ class Engine:
             hist.append([stamp, v])
         if (self.card.underlyings and self.vix.get("inverted") and self.vix.get("source") != "vixlive"
                 and "09:30" <= hm <= "16:00" and self.card.premarket.get("enabled") is not False):
-            self.emit("vix_inverted", at, ["VIX 刚高过了三个月 VIX：恐慌 Put 不再加",
-                      "怎么做：已有的 Put 拿到收盘或见好就收，新的不开。",
-                      "为什么：VIX 高过三个月 VIX（倒挂）之后，十次里约六七次是反弹，不是继续恐慌。",
-                      f"现在：VIX {self.vix.get('vix'):.1f}，三个月 VIX {self.vix.get('vix3m'):.1f}。"])
+            odte_u = [u for u in self.card.underlyings if u not in self.card.v2_only_underlyings]
+            v2_u = [u for u in self.card.underlyings if u in self.card.v2_only_underlyings]
+            inv_lines = ["VIX 刚高过了三个月 VIX：恐慌 Put 不再加",
+                         "怎么做：已有的 Put 拿到收盘或见好就收，新的不开。",
+                         "为什么：VIX 高过三个月 VIX（倒挂）之后，十次里约六七次是反弹，不是继续恐慌。",
+                         f"现在：VIX {self.vix.get('vix'):.1f}，三个月 VIX {self.vix.get('vix3m'):.1f}。"]
+            if odte_u:
+                self.emit("vix_inverted", at, inv_lines)
+            if v2_u:
+                self.emit("v2:vix_inverted", at, [f"「投研闭环·试跑 · 剧本⑦」 {inv_lines[0]}", *inv_lines[1:]], private=True)
         if "09:45" <= hm <= "15:00" and self.card.underlyings:
             self.panic(at, quotes)
         if "09:30" <= hm <= self.card.flat_by:
             for pin in self.card.pins:
                 self.pin(at, pin, bars, (prior_closes or {}).get(pin["sym"]))
+            if self.card.v2_playbooks:
+                self.run_playbooks(at, quotes, bars, prior_closes)
         self.save()
+
+    def run_playbooks(self, at: datetime, quotes: dict[str, dict], bars: dict[str, list[dict]],
+                      prior_closes: dict[str, list[float]] | None = None) -> None:
+        judge_fn = self._get_judge_fn()
+        if judge_fn is None:
+            return
+        qqq_bars = bars.get("QQQ", [])
+        for pb in self.card.v2_playbooks:
+            sym = pb["sym"]
+            pb_code = str(pb.get("playbook") or "")
+            sym_bars = bars.get(sym, [])
+            if not sym_bars:
+                continue
+            pb_state = self.state.setdefault("playbooks", {}).setdefault(f"{sym}:{pb_code}", {})
+            last_tk = sym_bars[-1]["time_key"]
+            if pb_state.get("last_bar", "") >= last_tk:
+                continue
+            pb_state["last_bar"] = last_tk
+            if pb_state.get("broken"):
+                continue
+            prev_close = number(pb.get("prev_close"))
+            if prev_close is None:
+                prev_close = number(quotes.get(sym, {}).get("prev_close_price"))
+            day_ctx = {
+                "sym": sym,
+                "prev_close": prev_close,
+                "open": float(sym_bars[0]["open"]),
+                "atr": number(pb.get("atr")),
+                "qqq_bars": qqq_bars,
+                "prior_closes": (prior_closes or {}).get(sym, []),
+                "vix_reading": self.vix,
+                "rule_id": pb.get("rule_id"),
+                "side": pb.get("side"),
+                "status": pb.get("status"),
+                "stop_hint": pb.get("stop"),
+            }
+            try:
+                res = judge_fn(pb_code, sym_bars, day_ctx)
+            except Exception as exc:  # noqa: BLE001
+                log(f"{sym} 剧本{pb_code} 判定出错：{type(exc).__name__}: {exc}")
+                continue
+            if not isinstance(res, dict):
+                continue
+            res_state = str(res.get("state") or "")
+            if res_state not in ("等确认", "可以做", "剧本破了"):
+                continue
+            trans_key = f"pb:{sym}:{pb_code}:{res_state}"
+            if trans_key in self.state["sent"] or trans_key in self.state["pending"]:
+                continue
+            if res_state == "剧本破了":
+                pb_state["broken"] = True
+            entry_px = number(res.get("entry_px"))
+            stop_px = number(res.get("stop"))
+            reason = str(res.get("reason") or "")
+            rule_id = str(res.get("rule_id") or pb.get("rule_id") or "")
+            side = str(pb.get("side") or "")
+            spot = number(quotes.get(sym, {}).get("last_price")) or entry_px or float(sym_bars[-1]["close"])
+            cost_gate = self._eval_cost_gate(sym, spot, number(pb.get("atr")), pb.get("cost_gate_atr"), at.date())
+            cg_line = _format_cost_gate(cost_gate)
+            is_s6_pending = (pb_code == "⑥" or pb.get("status") == "⑥待定仅观察")
+            prefix_tag = f"「投研闭环·试跑 · 剧本{pb_code}」" + ("「⑥ 待定，仅观察」" if is_s6_pending else "")
+            if res_state == "可以做":
+                headline = f"{prefix_tag} {sym} 可以做（{side}）"
+            elif res_state == "剧本破了":
+                headline = f"{prefix_tag} {sym} 剧本破了"
+            else:
+                headline = f"{prefix_tag} {sym} 等确认（{side}）"
+            lines = [headline]
+            if entry_px is not None or stop_px is not None:
+                px_part = f"进场价约 {entry_px:.2f}" if entry_px is not None else "进场按触发价"
+                st_part = f"止损 {stop_px:.2f}" if stop_px is not None else f"止损参考 {pb.get('stop') or '见剧本'}"
+                lines.append(f"怎么做：{px_part}；{st_part}。")
+            elif pb.get("entry_action") or pb.get("stop"):
+                lines.append(f"怎么做：{pb.get('entry_action', '')}；止损 {pb.get('stop', '')}。")
+            if reason:
+                lines.append(f"为什么：{reason}")
+            lines.append(cg_line)
+            self.emit(trans_key, at, lines, private=True)
+            self._record_trigger(
+                trans_key,
+                at=at,
+                sym=sym,
+                playbook=pb_code,
+                rule_id=rule_id,
+                side=side,
+                kind=res_state,
+                price=entry_px if entry_px is not None else float(sym_bars[-1]["close"]),
+                stop=stop_px,
+                cost_gate=cost_gate,
+                source="v2",
+                card_ref=pb.get("card_ref") or {},
+            )
 
     def panic(self, at: datetime, quotes: dict[str, dict]) -> None:
         c = self.card
@@ -497,20 +950,30 @@ class Engine:
         qchange = ratio(q.get("last_price"), q.get("prev_close_price"))
         if change is None or qchange is None:
             return
+        odte_u = [u for u in c.underlyings if u not in c.v2_only_underlyings]
+        v2_u = [u for u in c.underlyings if u in c.v2_only_underlyings]
         vix_chg = change / c.panic["vixy_to_vix"]
         now = f"现在：VIX 比昨天涨约 {vix_chg:.0%}，QQQ 比昨收{'低' if qchange < 0 else '高'} {abs(qchange):.1%}。"
         board = (" " + self.vix["text"]) if self.vix.get("source") == "vixlive" else ""
         if change >= VIXY_EXCLUDE - 1e-12:
-            self.emit("panic_excluded", at, ["VIX 今天已经涨过 13%：Put 不追了",
-                      "怎么做：没拿的不追；已经拿着的按计划拿到收盘或见好就收。",
-                      "为什么：涨到这个程度之后，十次里约六次是先反弹。", now + board])
+            excl_lines = ["VIX 今天已经涨过 13%：Put 不追了",
+                          "怎么做：没拿的不追；已经拿着的按计划拿到收盘或见好就收。",
+                          "为什么：涨到这个程度之后，十次里约六次是先反弹。", now + board]
+            if odte_u or not v2_u:
+                self.emit("panic_excluded", at, excl_lines)
+            if v2_u:
+                self.emit("v2:panic_excluded", at, [f"「投研闭环·试跑 · 剧本⑦」 {excl_lines[0]}", *excl_lines[1:]], private=True)
             return
         if not (VIXY_TRIGGER - 1e-12 <= change < VIXY_TRIGGER_MAX - 1e-12 and qchange < 0):
             return
         if c.premarket.get("enabled") is False:
-            self.emit("panic_disabled", at, ["今天不做恐慌 Put：VIX 盘前就高过了三个月 VIX",
-                      "怎么做：只看不动。",
-                      "为什么：VIX 高过三个月 VIX（倒挂）之后，十次里约六七次是反弹，不是继续恐慌。", now + board])
+            dis_lines = ["今天不做恐慌 Put：VIX 盘前就高过了三个月 VIX",
+                         "怎么做：只看不动。",
+                         "为什么：VIX 高过三个月 VIX（倒挂）之后，十次里约六七次是反弹，不是继续恐慌。", now + board]
+            if odte_u or not v2_u:
+                self.emit("panic_disabled", at, dis_lines)
+            if v2_u:
+                self.emit("v2:panic_disabled", at, [f"「投研闭环·试跑 · 剧本⑦」 {dis_lines[0]}", *dis_lines[1:]], private=True)
             return
         if self.vix.get("inverted"):
             return  # 已倒挂：看板（或兜底提醒）已经说了不做，这里不再喊买
@@ -547,20 +1010,48 @@ class Engine:
         strong = len(tails) >= c.panic["tail_recommended_met"]
         if len(tails) < c.panic["tail_min_met"]:
             return
-        if not strong and "panic_strong" in self.state["sent"]:
-            return
-        if strong:
-            lines = [f"恐慌来了：可以小仓位买 {'、'.join(c.underlyings)} 的 Put",
-                     "怎么做：买当天到期、略虚值的 Put，仓位按能全亏的钱算，拿到收盘，中途小反弹不走；VIX 涨过 13% 或高过三个月 VIX 就不再加。",
-                     f"为什么：{'；'.join(tails)}——这几种情况一起出现，像恐慌刚开始。",
-                     "历史：这种时候 QQQ 到收盘再跌 1.5% 以上的日子十次里约一到两次（平时十次不到半次），赚的就是这一两次。",
-                     now + board]
-        else:
-            lines = ["恐慌有苗头，还不够：先别动",
-                     "怎么做：先不买。再出现一条像恐慌刚开始的情况，我再提醒。",
-                     f"为什么：现在只有「{tails[0]}」这一条；还差：{'、'.join(missing)}。",
-                     now + board]
-        self.emit("panic_strong" if strong else "panic_weak", at, lines)
+        kind = "恐慌确认" if strong else "恐慌触发"
+
+        def _panic_lines(targets: list[str], prefix: str = "") -> list[str]:
+            if strong:
+                return [
+                    f"{prefix}恐慌来了：可以小仓位买 {'、'.join(targets)} 的 Put",
+                    "怎么做：买当天到期、略虚值的 Put，仓位按能全亏的钱算，拿到收盘，中途小反弹不走；VIX 涨过 13% 或高过三个月 VIX 就不再加。",
+                    f"为什么：{'；'.join(tails)}——这几种情况一起出现，像恐慌刚开始。",
+                    "历史：这种时候 QQQ 到收盘再跌 1.5% 以上的日子十次里约一到两次（平时十次不到半次），赚的就是这一两次。",
+                    now + board,
+                ]
+            return [
+                f"{prefix}恐慌有苗头，还不够：先别动",
+                "怎么做：先不买。再出现一条像恐慌刚开始的情况，我再提醒。",
+                f"为什么：现在只有「{tails[0]}」这一条；还差：{'、'.join(missing)}。",
+                now + board,
+            ]
+
+        if odte_u:
+            key = "panic_strong" if strong else "panic_weak"
+            if not (not strong and "panic_strong" in self.state["sent"]):
+                self.emit(key, at, _panic_lines(odte_u))
+                if self.card.v2_active:
+                    for u in odte_u:
+                        spot = number(quotes.get(u, {}).get("last_price"))
+                        cg = self._eval_cost_gate(u, spot, None, None, at.date())
+                        self._record_trigger(f"{key}:{u}", at=at, sym=u, playbook="⑦",
+                                             rule_id="panic.two_stage", side="做空", kind=kind,
+                                             price=spot, stop=None, cost_gate=cg, source="作战卡", card_ref={})
+
+        if v2_u:
+            v2_key = "v2:panic_strong" if strong else "v2:panic_weak"
+            if not (not strong and "v2:panic_strong" in self.state["sent"]):
+                self.emit(v2_key, at, _panic_lines(v2_u, prefix="「投研闭环·试跑 · 剧本⑦」 "), private=True)
+                for u in v2_u:
+                    meta = c.v2_panic_meta.get(u) or {}
+                    spot = number(quotes.get(u, {}).get("last_price"))
+                    cg = self._eval_cost_gate(u, spot, None, meta.get("cost_gate_atr"), at.date())
+                    self._record_trigger(f"{v2_key}:{u}", at=at, sym=u, playbook="⑦",
+                                         rule_id=meta.get("rule_id") or "panic.two_stage", side="做空",
+                                         kind=kind, price=spot, stop=None, cost_gate=cg, source="v2",
+                                         card_ref=meta.get("card_ref") or {})
 
     def pin(self, at: datetime, spec: dict, all_bars: dict[str, list[dict]],
             prior_closes: list[float] | None = None) -> None:
@@ -575,11 +1066,19 @@ class Engine:
         state["last_bar"] = bar["time_key"]
         if (spec.get("entry") or {}).get("mode") == "level":
             return self.pin_level(at, spec, bars, state, prior_closes)
-        peak_i = max(range(len(bars)), key=lambda i: float(bars[i]["high"]))
+        # 对齐 spike_backtest.py:98 / spike.py:64：30 分钟滚动高点窗口 [max(0, i-30):i+1]
+        p0 = max(0, len(bars) - 31)
+        peak_i = max(range(p0, len(bars)), key=lambda i: float(bars[i]["high"]))
         peak = float(bars[peak_i]["high"])
         identity = f"{bars[peak_i]['time_key']}:{peak}"
-        if identity != state.get("peak"):
-            state.update(peak=identity, armed_at=None)
+        same_armed_plateau = (
+            state.get("armed_at") is not None
+            and state.get("peak_px") == peak
+            and bars[peak_i]["time_key"] <= state["armed_at"]
+        )
+        if not same_armed_plateau and identity != state.get("peak"):
+            state.update(peak=identity, peak_px=peak, armed_at=None)
+        active_identity = state.get("peak") or identity
         low = min(float(b["low"]) for b in bars[peak_i:])
         close, opening = float(bar["close"]), float(bars[0]["open"])
         depth = peak / close - 1
@@ -602,20 +1101,25 @@ class Engine:
         threshold = number(spec.get("pin_depth_pct"))
         if threshold is None or threshold <= 0:
             return
-        prefix = f"pin:{sym}:{identity}"
+        is_v2_only = sym in self.card.v2_only_pins
+        source_tag = "v2" if is_v2_only else "作战卡"
+        rule_id = spec.get("rule_id") or "spike.pin_catch"
+        card_ref = spec.get("card_ref") or {}
+        prefix = f"pin:{sym}:{active_identity}"
         arrival = prefix + ":arrived"
         outside = (f"现在已过 {self.card.main_window[1]} 的主要时段，只当提示。"
                    if not self.card.main_window[0] <= bar_at.strftime("%H:%M") <= self.card.main_window[1] else "")
-        if state.get("armed_at") is None and depth >= threshold and score >= spec["min_score"]:
+        if state.get("armed_at") is None and depth >= threshold and score >= spec.get("min_score", self.card.rules["min_score"]):
             state["armed_at"] = bar["time_key"]
         if state.get("armed_at") is None:
             return
         if arrival not in self.state["sent"]:
             good = {"仍在开盘价上方": "还在开盘价上方", "高开≥3%": "今天高开 3% 以上", "开盘30分钟后": "开盘已过半小时", "QQQ同期跌>0.4%": "大盘也一起在跌"}
             reasons = "、".join(good[k] for k, v in pts.items() if v)
-            hist = ("历史：这种针（跌得够深、条件全齐），30 分钟内先弹 2% 的十次里约七次。" if score >= spec["best_score"]
+            hist = ("历史：这种针（跌得够深、条件全齐），30 分钟内先弹 2% 的十次里约七次。" if score >= spec.get("best_score", self.card.rules["best_score"])
                     else "历史：这种针等站回均线再接，十次里约五次先涨 2%，约两次先跌破针底，仓位放小。")
-            lines = [f"{sym} 插针了：准备接（买 Call）",
+            head = f"「投研闭环·试跑 · 剧本③」 {sym} 插针了：准备接（买 Call）" if is_v2_only else f"{sym} 插针了：准备接（买 Call）"
+            lines = [head,
                      f"怎么做：先别进。等 1 分钟 K 线收盘重新站上 1 分钟 MA20 我再提醒「可以接」；进了之后针底 {low:.2f} 跌破就走。",
                      f"为什么：从今天最高点 {peak:.2f} 跌到 {close:.2f}，跌了 {depth:.1%}，超过它平时一天的波动（{threshold:.1%}）"
                      + (f"，而且{reasons}。" if reasons else "。"), hist]
@@ -623,8 +1127,27 @@ class Engine:
                 lines.append(f"盘前写的不接情况：{spec['no_catch_if']}")
             if outside:
                 lines.append(outside)
-            self.emit(arrival, at, lines)
+            cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
+            if is_v2_only or spec.get("cost_gate_atr") is not None:
+                lines.append(_format_cost_gate(cg))
+            self.emit(arrival, at, lines, private=is_v2_only)
+            self._record_trigger(arrival, at=at, sym=sym, playbook="③", rule_id=rule_id,
+                                 side="做多", kind="插针了", price=close, stop=low,
+                                 cost_gate=cg, source=source_tag, card_ref=card_ref)
             return  # 确认必须来自之后的一根已收盘分钟线。
+        if (self.card.v2_active and state.get("confirmed_identity") == active_identity
+                and bar["time_key"] > (state.get("confirmed_at") or "")
+                and (prefix + ":broke") not in self.state["sent"]):
+            conf_low = number(state.get("confirmed_low"))
+            if conf_low is not None and (float(bar["low"]) <= conf_low or float(bar["close"]) < conf_low):
+                head = f"「投研闭环·试跑 · 剧本③」 {sym} 跌破针底 {conf_low:.2f}：止损出局" if is_v2_only else f"{sym} 跌破针底 {conf_low:.2f}：止损出局"
+                blines = [head, f"怎么做：针底 {conf_low:.2f} 已跌破，按纪律止损。"]
+                cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
+                self.emit(prefix + ":broke", at, blines, private=is_v2_only)
+                self._record_trigger(prefix + ":broke", at=at, sym=sym, playbook="③", rule_id=rule_id,
+                                     side="做多", kind="跌破针底", price=close, stop=conf_low,
+                                     cost_gate=cg, source=source_tag, card_ref=card_ref)
+                return
         period = int(self.card.rules["ma"])
         closes = ((prior_closes or [])[-20:] + [float(b["close"]) for b in bars])[-period - 1:]
         if bar["time_key"] <= state["armed_at"] or len(closes) < period + 1:
@@ -632,15 +1155,24 @@ class Engine:
         ma = sum(closes[-period:]) / period
         before = sum(closes[:-1]) / period
         if closes[-2] <= before and close > ma:
-            lines = [f"{sym} 可以接了：1 分钟收盘站回 1 分钟 MA20 了",
+            head = f"「投研闭环·试跑 · 剧本③」 {sym} 可以接了：1 分钟收盘站回 1 分钟 MA20 了" if is_v2_only else f"{sym} 可以接了：1 分钟收盘站回 1 分钟 MA20 了"
+            lines = [head,
                      f"怎么做：买当天到期、略虚值的 Call，进场价约 {close:.2f}；针底 {low:.2f} 跌破就走，{self.card.flat_by} 前全部了结。",
                      f"为什么：这一分钟收在 {close:.2f}，重新站上了 1 分钟 MA20 {ma:.2f}。"]
             if spec.get("no_catch_if"):
                 lines.append(f"盘前写的不接情况：{spec['no_catch_if']}")
             if outside:
                 lines.append(outside)
-            self.emit(prefix + ":confirmed", at, lines)
-
+            cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
+            if is_v2_only or spec.get("cost_gate_atr") is not None:
+                lines.append(_format_cost_gate(cg))
+            if self.emit(prefix + ":confirmed", at, lines, private=is_v2_only):
+                state["confirmed_at"] = bar["time_key"]
+                state["confirmed_low"] = low
+                state["confirmed_identity"] = active_identity
+            self._record_trigger(prefix + ":confirmed", at=at, sym=sym, playbook="③", rule_id=rule_id,
+                                 side="做多", kind="可以接", price=close, stop=low,
+                                 cost_gate=cg, source=source_tag, card_ref=card_ref)
 
     def pin_level(self, at: datetime, spec: dict, bars: list[dict], state: dict,
                   prior_closes: list[float] | None = None) -> None:
@@ -659,16 +1191,26 @@ class Engine:
         bar_at = datetime.fromisoformat(bar["time_key"]).replace(tzinfo=ET)
         outside = (f"现在已过 {self.card.main_window[1]} 的主要时段，只当提示。"
                    if not self.card.main_window[0] <= bar_at.strftime("%H:%M") <= self.card.main_window[1] else "")
+        is_v2_only = sym in self.card.v2_only_pins
+        source_tag = "v2" if is_v2_only else "作战卡"
+        rule_id = spec.get("rule_id") or "spike.pin_catch"
+        card_ref = spec.get("card_ref") or {}
+        threshold = number(spec.get("pin_depth_pct"))
         prefix = f"lvl:{sym}"
         if (wrong and close < wrong) or (not wrong and hold and close < hold):
             broken = wrong or hold
             if prefix + ":broke" not in self.state["sent"]:
-                lines = [f"{sym} 跌破 {broken:.2f} 了：今天不接",
+                head = f"「投研闭环·试跑 · 剧本③」 {sym} 跌破 {broken:.2f} 了：今天不接" if is_v2_only else f"{sym} 跌破 {broken:.2f} 了：今天不接"
+                lines = [head,
                          "怎么做：不买；已经拿着的按止损走。",
                          f"为什么：盘前写的进法是守住 {broken:.2f} 再接，这一分钟收在 {close:.2f}，守不住就是剧本破了。"]
                 if spec.get("no_catch_if"):
                     lines.append(f"盘前写的不接情况：{spec['no_catch_if']}")
-                self.emit(prefix + ":broke", at, lines)
+                self.emit(prefix + ":broke", at, lines, private=is_v2_only)
+                cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
+                self._record_trigger(prefix + ":broke", at=at, sym=sym, playbook="③", rule_id=rule_id,
+                                     side="做多", kind="剧本破了", price=close, stop=broken,
+                                     cost_gate=cg, source=source_tag, card_ref=card_ref)
             state["armed_at"] = None
             return
         if prefix + ":broke" in self.state["sent"]:
@@ -678,7 +1220,8 @@ class Engine:
             return
         if state.get("armed_at") is None and len(bars) >= 2 and low <= vwap * 1.0015 and (not hold or close >= hold):
             state["armed_at"], state["pull_low"] = bar["time_key"], low
-            lines = [f"{sym} 回到 VWAP 附近了：准备接（买 Call）",
+            head = f"「投研闭环·试跑 · 剧本③」 {sym} 回到 VWAP 附近了：准备接（买 Call）" if is_v2_only else f"{sym} 回到 VWAP 附近了：准备接（买 Call）"
+            lines = [head,
                      f"怎么做：先别进。等 1 分钟 K 线收盘重新站上 1 分钟 MA20 我再提醒「可以接」；跌破 {hold:.2f} 就不做。" if hold else
                      "怎么做：先别进。等 1 分钟 K 线收盘重新站上 1 分钟 MA20 我再提醒「可以接」。",
                      f"为什么：价格回到 VWAP {vwap:.2f} 附近" + (f"、还守着 {hold:.2f}" if hold else "") + "，这是盘前写的进法：剧本里回落本来就该浅，不等深针。"]
@@ -686,7 +1229,11 @@ class Engine:
                 lines.append(f"盘前原话：{entry['text']}")
             if outside:
                 lines.append(outside)
-            self.emit(prefix + ":arrived", at, lines)
+            self.emit(prefix + ":arrived", at, lines, private=is_v2_only)
+            cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
+            self._record_trigger(prefix + ":arrived", at=at, sym=sym, playbook="③", rule_id=rule_id,
+                                 side="做多", kind="插针了", price=close, stop=low,
+                                 cost_gate=cg, source=source_tag, card_ref=card_ref)
             return
         if state.get("armed_at") is None:
             return
@@ -699,14 +1246,66 @@ class Engine:
         before = sum(closes[:-1]) / period
         if closes[-2] <= before and close > ma and close >= vwap and prefix + ":confirmed" not in self.state["sent"]:
             stop = float(state["pull_low"])
-            lines = [f"{sym} 可以接了：1 分钟收盘站回 1 分钟 MA20 和 VWAP 了",
+            head = f"「投研闭环·试跑 · 剧本③」 {sym} 可以接了：1 分钟收盘站回 1 分钟 MA20 和 VWAP 了" if is_v2_only else f"{sym} 可以接了：1 分钟收盘站回 1 分钟 MA20 和 VWAP 了"
+            lines = [head,
                      f"怎么做：买当天到期、略虚值的 Call，进场价约 {close:.2f}；回踩低点 {stop:.2f} 跌破就走，{self.card.flat_by} 前全部了结。",
                      f"为什么：这一分钟收在 {close:.2f}，重新站上 1 分钟 MA20 {ma:.2f} 和 VWAP {vwap:.2f}" + (f"，也站回了 {hold:.2f}。" if hold else "。")]
             if spec.get("no_catch_if"):
                 lines.append(f"盘前写的不接情况：{spec['no_catch_if']}")
             if outside:
                 lines.append(outside)
-            self.emit(prefix + ":confirmed", at, lines)
+            self.emit(prefix + ":confirmed", at, lines, private=is_v2_only)
+            cg = self._eval_cost_gate(sym, close, threshold, spec.get("cost_gate_atr"), at.date())
+            self._record_trigger(prefix + ":confirmed", at=at, sym=sym, playbook="③", rule_id=rule_id,
+                                 side="做多", kind="可以接", price=close, stop=stop,
+                                 cost_gate=cg, source=source_tag, card_ref=card_ref)
+
+    def finalize_day(self, at: datetime) -> None:
+        if not self.card.v2_active:
+            return
+        triggered = set(self.state.get("triggered", []))
+        watched: list[tuple[str, str, str, str, float | None, str, dict]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for pb in self.card.v2_playbooks:
+            sym = pb["sym"]
+            pb_code = str(pb.get("playbook") or "")
+            if (sym, pb_code) not in seen_pairs:
+                seen_pairs.add((sym, pb_code))
+                watched.append((sym, pb_code, str(pb.get("rule_id") or ""), str(pb.get("side") or ""),
+                                number(pb.get("cost_gate_atr")), "v2", pb.get("card_ref") or {}))
+        for pin in self.card.pins:
+            sym = pin["sym"]
+            if (sym, "③") not in seen_pairs:
+                seen_pairs.add((sym, "③"))
+                src = "v2" if sym in self.card.v2_only_pins else "作战卡"
+                watched.append((sym, "③", str(pin.get("rule_id") or "spike.pin_catch"), "做多",
+                                number(pin.get("cost_gate_atr")), src, pin.get("card_ref") or {}))
+        for u in self.card.underlyings:
+            if (u, "⑦") not in seen_pairs:
+                seen_pairs.add((u, "⑦"))
+                src = "v2" if u in self.card.v2_only_underlyings else "作战卡"
+                meta = self.card.v2_panic_meta.get(u) or {}
+                watched.append((u, "⑦", str(meta.get("rule_id") or "panic.two_stage"), "做空",
+                                number(meta.get("cost_gate_atr")), src, meta.get("card_ref") or {}))
+        for sym, pb_code, rule_id, side, gate, src, card_ref in watched:
+            if f"{sym}:{pb_code}" in triggered or sym in triggered:
+                continue
+            cg = {"straddle": None, "gate": gate, "是否过门": "没取到"}
+            self._record_trigger(
+                f"notrig:{sym}:{pb_code}",
+                at=at,
+                sym=sym,
+                playbook=pb_code,
+                rule_id=rule_id,
+                side=side,
+                kind="当天没触发",
+                price=None,
+                stop=None,
+                cost_gate=cg,
+                source=src,
+                card_ref=card_ref,
+            )
+        self.save()
 
 
 def rth(rows: list[dict], day: date, before: str | None = None) -> list[dict]:
@@ -715,39 +1314,194 @@ def rth(rows: list[dict], day: date, before: str | None = None) -> list[dict]:
                   key=lambda r: r["time_key"])
 
 
-def replay(card: Card, daily: dict[str, list[dict]], pool: list[str]) -> None:
+def _latest_prior_day_close(sym: str, day: date, mdir: Path) -> float | None:
+    sym_dir = mdir / sym
+    if not sym_dir.is_dir():
+        return None
+    day_str = str(day)
+    candidates = sorted(
+        p for p in sym_dir.iterdir()
+        if p.is_file() and re.fullmatch(r"\d{4}-\d{2}-\d{2}\.json", p.name) and p.stem < day_str
+    )
+    if not candidates:
+        return None
+    prev_path = candidates[-1]
+    try:
+        rows = sorted(json.loads(prev_path.read_text(encoding="utf-8")), key=lambda r: r["time_key"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if not rows:
+        return None
+    prev_d = date.fromisoformat(prev_path.stem)
+    rth_rows = rth(rows, prev_d)
+    target_rows = rth_rows or rows
+    return number(target_rows[-1].get("close"))
+
+
+def _atr_from_minutes_dir(sym: str, day: date, mdir: Path) -> float | None:
+    sym_dir = mdir / sym
+    if not sym_dir.is_dir():
+        return None
+    day_str = str(day)
+    candidates = sorted(
+        p for p in sym_dir.iterdir()
+        if p.is_file() and re.fullmatch(r"\d{4}-\d{2}-\d{2}\.json", p.name) and p.stem < day_str
+    )[-15:]
+    if len(candidates) < 2:
+        return None
+    daily_stats: list[tuple[float, float, float]] = []
+    for p in candidates:
+        try:
+            rows = sorted(json.loads(p.read_text(encoding="utf-8")), key=lambda r: r["time_key"])
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        prev_d = date.fromisoformat(p.stem)
+        target = rth(rows, prev_d) or rows
+        if not target:
+            continue
+        hi = max(float(r["high"]) for r in target)
+        lo = min(float(r["low"]) for r in target)
+        cl = float(target[-1]["close"])
+        daily_stats.append((hi, lo, cl))
+    if len(daily_stats) < 2:
+        return None
+    ranges = [
+        (daily_stats[i][0] - daily_stats[i][1]) / daily_stats[i - 1][2]
+        for i in range(1, len(daily_stats))
+        if daily_stats[i - 1][2] > 0
+    ]
+    return (sum(ranges) / len(ranges)) if ranges else None
+
+
+def _is_recent_daily(rows: list[dict], day: date) -> bool:
+    if not rows:
+        return False
+    tk = str(rows[-1].get("time_key") or "")[:10]
+    if not tk:
+        return True  # 合成单测里无 time_key 的条目视作有效昨收
+    try:
+        return (day - date.fromisoformat(tk)).days <= 7
+    except ValueError:
+        return False
+
+
+def replay(card: Card, daily: dict[str, list[dict]], pool: list[str],
+           minutes_dir: Path | None = None) -> None:
+    mdir = minutes_dir or MINUTES
+    v2_mode = bool(minutes_dir is not None or card.v2_active)
+    watch_syms = {"QQQ", *pool, *(p["sym"] for p in card.pins)}
+    if card.v2_active:
+        watch_syms.update(pb["sym"] for pb in card.v2_playbooks)
+        watch_syms.update(card.underlyings)
     series, prior_closes = {}, {}
-    for sym in {"QQQ", *pool, *(p["sym"] for p in card.pins)}:
-        path = MINUTES / sym / f"{card.day}.json"
+    premarket_closes: dict[str, float] = {}
+    for sym in watch_syms:
+        path = mdir / sym / f"{card.day}.json"
         rows = sorted(json.loads(path.read_text()), key=lambda r: r["time_key"]) if path.exists() else []
-        prior_closes[sym] = [float(r["close"]) for r in rows if r["time_key"] < f"{card.day} 09:30:00"][-20:]
+        pre_rows = [r for r in rows if r["time_key"] < f"{card.day} 09:30:00"]
+        prior_closes[sym] = [float(r["close"]) for r in pre_rows[-20:]]
+        if pre_rows:
+            c_pre = number(pre_rows[-1].get("close"))
+            if c_pre is not None:
+                premarket_closes[sym] = c_pre
         series[sym] = rth(rows, card.day)
-    previous = {s: float(rows[-1]["close"]) for s, rows in daily.items() if rows}
+
     vixy, prior = [], []
-    with (DATA_DIR / "research" / "vixy_1m.csv").open() as fh:
-        for row in csv.DictReader(fh):
-            stamp = row["time_key"]
-            if "09:30:00" <= stamp[11:19] <= "16:00:00":
-                if stamp[:10] == str(card.day):
-                    vixy.append({k: v if k == "time_key" else float(v) for k, v in row.items()})
-                elif stamp[:10] < str(card.day) and (not prior or stamp > prior[0]):
-                    prior = [stamp, float(row["close"])]
-    series["VIXY"] = rth(vixy, card.day)
-    if "VIXY" not in previous and prior:
-        previous["VIXY"] = prior[1]
+    vixy_csv = DATA_DIR / "research" / "vixy_1m.csv"
+    if vixy_csv.exists():
+        with vixy_csv.open() as fh:
+            for row in csv.DictReader(fh):
+                stamp = row["time_key"]
+                if "09:30:00" <= stamp[11:19] <= "16:00:00":
+                    if stamp[:10] == str(card.day):
+                        vixy.append({k: v if k == "time_key" else float(v) for k, v in row.items()})
+                    elif stamp[:10] < str(card.day) and (not prior or stamp > prior[0]):
+                        prior = [stamp, float(row["close"])]
+    elif not v2_mode:
+        vixy_csv.open()  # 保持未传 --minutes-dir 且未启用 v2 时缺文件的原报错
+
+    if not vixy and v2_mode:
+        vixy_json = mdir / "VIXY" / f"{card.day}.json"
+        if vixy_json.exists():
+            vixy_rows = sorted(json.loads(vixy_json.read_text()), key=lambda r: r["time_key"])
+            pre_v = [r for r in vixy_rows if r["time_key"] < f"{card.day} 09:30:00"]
+            if pre_v and number(pre_v[-1].get("close")) is not None:
+                premarket_closes["VIXY"] = float(pre_v[-1]["close"])
+            series["VIXY"] = rth(vixy_rows, card.day)
+        else:
+            series["VIXY"] = []
+    else:
+        series["VIXY"] = rth(vixy, card.day)
+
+    if not v2_mode:
+        previous = {s: float(rows[-1]["close"]) for s, rows in daily.items() if rows}
+        if "VIXY" not in previous and prior:
+            previous["VIXY"] = prior[1]
+    else:
+        previous = {}
+        pb_prev = {pb["sym"]: number(pb.get("prev_close")) for pb in card.v2_playbooks if number(pb.get("prev_close")) is not None}
+        pin_prev = {p["sym"]: number(p.get("prev_close")) for p in card.pins if number(p.get("prev_close")) is not None}
+        all_prev_syms = set(series) | set(daily) | set(pb_prev) | set(pin_prev) | {"QQQ", "VIXY"}
+        for sym in all_prev_syms:
+            d_rows = daily.get(sym, [])
+            if _is_recent_daily(d_rows, card.day):
+                previous[sym] = float(d_rows[-1]["close"])
+                continue
+            prev_file_close = _latest_prior_day_close(sym, card.day, mdir)
+            if prev_file_close is not None:
+                previous[sym] = prev_file_close
+                continue
+            if sym == "VIXY" and prior and _is_recent_daily([{"time_key": prior[0]}], card.day):
+                previous[sym] = prior[1]
+                continue
+            if sym in premarket_closes:
+                previous[sym] = premarket_closes[sym]
+                continue
+            if sym in pb_prev:
+                previous[sym] = float(pb_prev[sym])
+                continue
+            if sym in pin_prev:
+                previous[sym] = float(pin_prev[sym])
+                continue
+            if sym == "QQQ" and card.odte_qqq_close is not None:
+                previous[sym] = float(card.odte_qqq_close)
+                continue
+            if d_rows:
+                previous[sym] = float(d_rows[-1]["close"])
+            elif sym == "VIXY" and prior:
+                previous[sym] = prior[1]
+
     if not series["VIXY"] or not series["QQQ"] or any(s not in previous for s in ("QQQ", "VIXY")):
         raise ValueError("回放缺少 VIXY、QQQ 当日分钟线或昨收，无法可靠判断")
     for p in card.pins:
-        if p.get("prev_close"):
+        if p.get("prev_close") and (not v2_mode or _is_recent_daily(daily.get(p["sym"], []), card.day)):
             previous[p["sym"]] = p["prev_close"]
+        elif p.get("prev_close") is None and p["sym"] in previous:
+            p["prev_close"] = previous[p["sym"]]
+        elif p.get("prev_close") is not None and p["sym"] not in previous:
+            previous[p["sym"]] = p["prev_close"]
+        if v2_mode and p.get("pin_depth_pct") is None:
+            atr_m = _atr_from_minutes_dir(p["sym"], card.day, mdir)
+            if atr_m is not None:
+                p["pin_depth_pct"] = atr_m
+    for pb in card.v2_playbooks:
+        if number(pb.get("prev_close")) is None and pb["sym"] in previous:
+            pb["prev_close"] = previous[pb["sym"]]
+        if number(pb.get("atr")) is None and v2_mode:
+            atr_m = _atr_from_minutes_dir(pb["sym"], card.day, mdir)
+            if atr_m is not None:
+                pb["atr"] = atr_m
+
     events = {}
     for sym, rows in series.items():
         for row in rows:
             events.setdefault(row["time_key"], {})[sym] = row
     seen = {s: [] for s in series}
     totals = {s: [0.0, 0.0] for s in series}
-    engine = Engine(card, Telegram(True).send, pool, note=lambda m: print(m, flush=True))
+    tg = Telegram(True)
+    engine = Engine(card, tg.send, pool, note=lambda m: print(m, flush=True), send_private=tg.send_private)
     engine.startup(datetime.combine(card.day, datetime.min.time(), ET).replace(hour=9, minute=25))
+    last_dt = datetime.combine(card.day, datetime.min.time(), ET).replace(hour=16, minute=0)
     for stamp, changes in sorted(events.items()):
         quotes = {}
         for sym, row in changes.items():
@@ -757,8 +1511,10 @@ def replay(card: Card, daily: dict[str, list[dict]], pool: list[str]) -> None:
             totals[sym][1] += (float(row["high"]) + float(row["low"]) + float(row["close"])) / 3 * volume
             quotes[sym] = dict(last_price=row["close"], prev_close_price=previous.get(sym),
                                open_price=series[sym][0]["open"], volume=totals[sym][0], turnover=totals[sym][1])
-        engine.step(datetime.fromisoformat(stamp).replace(tzinfo=ET), quotes,
+        last_dt = datetime.fromisoformat(stamp).replace(tzinfo=ET)
+        engine.step(last_dt, quotes,
                     {s: rows for s, rows in seen.items() if rows and rows[-1]["time_key"] == stamp}, prior_closes)
+    engine.finalize_day(last_dt)
     if not engine.count:
         print("当日无触发")
     vmax = max(float(b["high"]) for b in series["VIXY"]) / previous["VIXY"] - 1
@@ -768,14 +1524,16 @@ def replay(card: Card, daily: dict[str, list[dict]], pool: list[str]) -> None:
         d = engine.diagnostics.get(p["sym"])
         detail = (f"最大回落 {d['depth']:.2%}（{d['at']}，当时 {d['score']}/4 分），最高 {d['max_score']}/4 分"
                   if d else "缺少当日分钟线")
-        print(f"接针判断 {p['sym']}：阈值 {pct(number(p.get('pin_depth_pct')))}，门槛 {p['min_score']} 分；{detail}")
+        print(f"接针判断 {p['sym']}：阈值 {pct(number(p.get('pin_depth_pct')))}，门槛 {p.get('min_score', card.rules['min_score'])} 分；{detail}")
 
 
 class LiveFeed:
-    def __init__(self, pins: list[dict], pool: list[str]):
+    def __init__(self, pins: list[dict], pool: list[str], extra_subs: list[str] | None = None):
         self.ctx = None
-        self.subscribed = [f"US.{s}" for s in sorted({"QQQ", *(p["sym"] for p in pins)})]
-        self.codes = [f"US.{s}" for s in sorted({"QQQ", "VIXY", *pool, *(p["sym"] for p in pins)})]
+        sub_syms = sorted({"QQQ", *(p["sym"] for p in pins), *(extra_subs or ())})
+        self.subscribed = [f"US.{s}" for s in sub_syms]
+        self.codes = [f"US.{s}" for s in sorted({"QQQ", "VIXY", *pool, *sub_syms})]
+        self._straddle_cache: dict[tuple[str, date], tuple[float, float | None]] = {}
         try:
             with socket.create_connection(("127.0.0.1", 11111), timeout=3):
                 pass
@@ -796,6 +1554,51 @@ class LiveFeed:
         if self.ctx is not None:
             self.ctx.close()
             self.ctx = None
+
+    def straddle_price(self, sym: str, spot: float, today: date) -> float | None:
+        """按 odds.py:52-78, 217-219 取当期平值跨式卖价（call_ask + put_ask），带单标的缓存与异常兜底。"""
+        if self.ctx is None or spot <= 0:
+            return None
+        key = (sym, today)
+        now_m = time.monotonic()
+        cached = self._straddle_cache.get(key)
+        if cached is not None and now_m - cached[0] < 60.0:
+            return cached[1]
+        val: float | None = None
+        try:
+            today_str = today.isoformat()
+            ret, ex = self.ctx.get_option_expiration_date(f"US.{sym}")
+            if ret == self.ok and ex is not None and not ex.empty:
+                dates = sorted(x for x in ex["strike_time"] if str(x) >= today_str)
+                if dates:
+                    exp = str(dates[0])
+                    ret_c, ch = self.ctx.get_option_chain(f"US.{sym}", start=exp, end=exp)
+                    if ret_c == self.ok and ch is not None and not ch.empty:
+                        picked: dict[str, str] = {}
+                        for kind in ("CALL", "PUT"):
+                            sub = ch[ch["option_type"] == kind]
+                            ks = sorted(set(sub["strike_price"]))
+                            if ks:
+                                k_atm = min(ks, key=lambda x: abs(float(x) - spot))
+                                picked[kind] = str(sub[sub["strike_price"] == k_atm]["code"].iloc[0])
+                        if "CALL" in picked and "PUT" in picked:
+                            ret_q, qdf = self.ctx.get_market_snapshot([picked["CALL"], picked["PUT"]])
+                            if ret_q == self.ok and qdf is not None and not qdf.empty:
+                                qmap = {r["code"]: r for r in qdf.to_dict(orient="records")}
+                                c_row = qmap.get(picked["CALL"], {})
+                                p_row = qmap.get(picked["PUT"], {})
+                                fresh_from = f"{today_str} 07:30"
+                                c_upd = str(c_row.get("update_time") or "")
+                                p_upd = str(p_row.get("update_time") or "")
+                                stale = (bool(c_upd) and c_upd < fresh_from) or (bool(p_upd) and p_upd < fresh_from)
+                                c_ask = number(c_row.get("ask_price"))
+                                p_ask = number(p_row.get("ask_price"))
+                                if not stale and c_ask is not None and p_ask is not None and c_ask > 0 and p_ask > 0:
+                                    val = float(c_ask + p_ask)
+        except Exception:  # noqa: BLE001
+            val = None
+        self._straddle_cache[key] = (now_m, val)
+        return val
 
     def poll(self, at: datetime) -> tuple[dict, dict, dict]:
         quotes, bars, prior_closes = {}, {}, {}
@@ -832,11 +1635,17 @@ def _grab_in_background(day: date) -> None:
 
 
 def live(card: Card, pool: list[str], dry: bool, once: bool) -> None:
-    engine = Engine(card, Telegram(dry).send, pool, persistent=not dry,
-                    note=(lambda m: print(m, flush=True)) if dry else None)
+    tg = Telegram(dry)
     feed = None
+    engine = Engine(
+        card, tg.send, pool, persistent=not dry,
+        note=(lambda m: print(m, flush=True)) if dry else None,
+        send_private=tg.send_private,
+        straddle_lookup=lambda sym, spot, d: feed.straddle_price(sym, spot, d) if feed is not None else None,
+    )
     vix_at = None
     seen_mtime = card_mtime(card.day)
+    seen_wmtime = watch_mtime(card.day)
     recon_done = {"freeze": dry or once, "grab": dry or once}   # 收盘对账的两件顺手活：开盘留底、收盘前存分钟线
     c_hm, g_hm = close_hm(card.day), grab_hm(card.day)          # 全天市 16:00 / 15:54，半日市 13:00 / 12:54
     try:
@@ -844,6 +1653,7 @@ def live(card: Card, pool: list[str], dry: bool, once: bool) -> None:
             now = datetime.now(ET)
             hm = now.strftime("%H:%M")
             if not once and (now.date() != card.day or hm >= c_hm):
+                engine.finalize_day(now)
                 return
             if not once and hm < "09:25":
                 time.sleep(min(60, (now.replace(hour=9, minute=25, second=0, microsecond=0) - now).total_seconds()))
@@ -851,9 +1661,23 @@ def live(card: Card, pool: list[str], dry: bool, once: bool) -> None:
             started = time.monotonic()
             # river 11-10：改判后 odte_card 重画了日内卡 → 按文件改动时间重读；名单变了换订阅并在群里说一行
             mtime = card_mtime(card.day)
+            wmtime = watch_mtime(card.day)
+            need_reload = False
+            reload_ts = 0.0
             if mtime is not None and mtime != seen_mtime and time.time() - mtime >= CARD_SETTLE_SECONDS:
                 seen_mtime = mtime
-                if refresh_card(engine, card.day, now, mtime) and feed is not None:
+                need_reload = True
+                reload_ts = mtime
+            if wmtime is not None and wmtime != seen_wmtime and time.time() - wmtime >= CARD_SETTLE_SECONDS:
+                seen_wmtime = wmtime
+                need_reload = True
+                reload_ts = max(reload_ts, wmtime)
+            elif wmtime is None and seen_wmtime is not None:
+                seen_wmtime = None
+                need_reload = True
+                reload_ts = max(reload_ts, time.time())
+            if need_reload:
+                if refresh_card(engine, card.day, now, reload_ts) and feed is not None:
                     feed.close()
                     feed = None
                 card = engine.card
@@ -882,7 +1706,7 @@ def live(card: Card, pool: list[str], dry: bool, once: bool) -> None:
                     log(f"开盘留底没成（{type(exc).__name__}），收盘对账会用盘上那版卡")
             try:
                 if feed is None:
-                    feed = LiveFeed(card.pins, pool)
+                    feed = LiveFeed(card.pins, pool, extra_subs=card.v2_k1m_syms) if card.v2_active else LiveFeed(card.pins, pool)
                 quotes, bars, prior_closes = feed.poll(now)
                 if not recon_done["grab"] and hm >= g_hm:
                     recon_done["grab"] = True
@@ -917,6 +1741,8 @@ def cmd_alerts(args) -> None:
     try:
         if args.pins is not None and not args.replay:
             raise ValueError("--pins 只用于离线回放")
+        if getattr(args, "minutes_dir", None) is not None and not args.replay:
+            raise ValueError("--minutes-dir 只用于离线回放")
         if not args.replay and not args.once and not is_trading_day(datetime.now(ET).date()):
             log("美股休市，盘中提醒今天不启动")
             print("美股休市，盘中提醒今天不启动")
@@ -929,9 +1755,10 @@ def cmd_alerts(args) -> None:
         day = date.fromisoformat(args.replay) if args.replay else datetime.now(ET).date()
         card = load_card(day, parse_pins(args.pins))
         daily = daily_context(card)
-        pool = symbols_pool()
+        minutes_dir = Path(args.minutes_dir).expanduser() if getattr(args, "minutes_dir", None) else None
+        pool = symbols_pool(minutes_dir=minutes_dir)
         if args.replay:
-            replay(card, daily, pool)
+            replay(card, daily, pool, minutes_dir=minutes_dir)
         else:
             live(card, pool, args.dry_run, args.once)
     except (OSError, ValueError) as exc:

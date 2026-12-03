@@ -401,6 +401,7 @@ def main() -> None:
     al = sub.add_parser("alerts", help="盘中 Telegram 提醒 / 离线回放")
     al.add_argument("--replay", metavar="YYYY-MM-DD", help="用本地分钟线离线回放")
     al.add_argument("--pins", help="回放接针名单，例如 TSLA:3.0,NVDA:2.5；省略百分数则算 ATR14")
+    al.add_argument("--minutes-dir", default=None, help="离线回放分钟线目录（默认 data/cache/futu/1m）")
     al.add_argument("--dry-run", action="store_true", help="只打印，不发 Telegram、不写去重状态")
     al.add_argument("--once", action="store_true", help="实盘只读取一轮，忽略常驻时段限制")
     dm = sub.add_parser("demo"); dm.add_argument("--start", default="2026-06-15"); dm.add_argument("--end", default="2026-09-25")
