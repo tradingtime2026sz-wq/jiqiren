@@ -151,6 +151,11 @@ def log(message: str) -> None:
         fh.write(f"{datetime.now(ET):%Y-%m-%d %H:%M:%S %Z} {message}\n")
 
 
+
+def playbook_observe_only(pb: dict) -> bool:
+    """剧本盯盘单里这一条是否仍是「仅观察」：看 status。⑥ 自 river 2026-12-03 拍板计入后，status 为「在用」就不再标。"""
+    return "仅观察" in str((pb or {}).get("status") or "")
+
 def number(value) -> float | None:
     try:
         n = float(value)
@@ -909,7 +914,7 @@ class Engine:
             spot = number(quotes.get(sym, {}).get("last_price")) or entry_px or float(sym_bars[-1]["close"])
             cost_gate = self._eval_cost_gate(sym, spot, number(pb.get("atr")), pb.get("cost_gate_atr"), at.date())
             cg_line = _format_cost_gate(cost_gate)
-            is_s6_pending = (pb_code == "⑥" or pb.get("status") == "⑥待定仅观察")
+            is_s6_pending = playbook_observe_only(pb)
             prefix_tag = f"「投研闭环·试跑 · 剧本{pb_code}」" + ("「⑥ 待定，仅观察」" if is_s6_pending else "")
             if res_state == "可以做":
                 headline = f"{prefix_tag} {sym} 可以做（{side}）"

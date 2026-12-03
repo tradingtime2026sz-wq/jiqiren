@@ -870,3 +870,10 @@ def test_legacy_pin_matches_origin_main_when_v2_unset_or_odte_target(tmp_path, m
     assert len(prv_mix) == 1 and "V2PIN 插针了" in prv_mix[0]  # V2PIN caught wick-only bar!
 
 
+
+
+def test_playbook6_in_use_has_no_observe_only_tag():
+    """river 2026-12-03 拍板 ⑥ 计入：status 为「在用」不再带「仅观察」标；旧的待定状态仍会标。"""
+    assert a.playbook_observe_only({"playbook": "⑥", "status": "在用"}) is False
+    assert a.playbook_observe_only({"playbook": "⑥", "status": "⑥待定仅观察"}) is True
+    assert a.playbook_observe_only({"playbook": "①"}) is False
