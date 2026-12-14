@@ -877,3 +877,67 @@ def test_playbook6_in_use_has_no_observe_only_tag():
     assert a.playbook_observe_only({"playbook": "⑥", "status": "在用"}) is False
     assert a.playbook_observe_only({"playbook": "⑥", "status": "⑥待定仅观察"}) is True
     assert a.playbook_observe_only({"playbook": "①"}) is False
+
+
+# ---------------------------------------------------------------------------
+# 主要矛盾选票（萬里 12-14）：方向以主要矛盾为准，CRWV 这类受损侧不再被接多
+# ---------------------------------------------------------------------------
+def _write_mc_watch(v2_root: Path, day: date, playbooks: list[dict]) -> Path:
+    path = v2_root / "data" / str(day) / "main_contradiction_watch.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema": "main-contradiction-watch.v1", "playbooks": playbooks},
+                               ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def test_main_contradiction_side_overrides_v2_and_odte(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
+    v2_root = tmp_path / "v2"
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(v2_root))
+    _write_odte(tmp_path / "cards", DAY, [dict(sym="CRWV", side="Call", prev_close=40.75, pin_depth_pct=0.09),
+                                          dict(sym="TSLA", side="Call", prev_close=200.0, pin_depth_pct=0.03)])
+    _write_watch(v2_root, DAY, playbooks=[
+        dict(sym="CRWV", playbook="③", rule_id="M_L3_PIN_MA20_RECLAIM", side="做多", rank=1, cost_gate_atr=1.3),
+        dict(sym="IREN", playbook="④", rule_id="M_L4_OVERSOLD_RECLAIM", side="做多", rank=2, cost_gate_atr=1.6),
+        dict(sym="MDB", playbook="⑤", rule_id="M_S5_UNDERWATER_REJECT", side="做空", rank=3, cost_gate_atr=1.3),
+    ], pin_names=[dict(sym="CRWV", side="Call", pin_depth_pct=0.09)])
+    mp = _write_mc_watch(v2_root, DAY, [
+        dict(sym="CRWV", playbook="⑤", side="做空"),
+        dict(sym="CRWV", playbook="⑥", side="做空"),
+        dict(sym="IREN", playbook="⑤", side="做空"),
+        dict(sym="AVGO", playbook="①", side="做多"),
+        dict(sym="AVGO", playbook="⑤", side="做多"),   # 剧本和方向对不上：丢掉
+        dict(sym="QQQ", playbook="①", side="做多"),    # 指数不做：丢掉
+    ])
+    c = a.load_card(DAY)
+    pbs = [(pb["sym"], pb["playbook"], pb["side"], pb["source"]) for pb in c.v2_playbooks]
+    assert pbs[:4] == [("CRWV", "⑤", "做空", "主要矛盾"), ("CRWV", "⑥", "做空", "主要矛盾"),
+                       ("IREN", "⑤", "做空", "主要矛盾"), ("AVGO", "①", "做多", "主要矛盾")]
+    assert ("IREN", "④", "做多", "v2") not in pbs          # v2 反方向的剧本撤掉
+    assert ("MDB", "⑤", "做空", "v2") in pbs               # 主要矛盾没说的票照旧
+    assert "CRWV" not in {p["sym"] for p in c.pins}         # 作战卡和 v2 的接多都撤掉
+    assert "TSLA" in {p["sym"] for p in c.pins}
+    assert a.watch_mtime(DAY) >= mp.stat().st_mtime
+
+
+def test_main_contradiction_alone_activates_playbooks_and_labels_alert(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
+    v2_root = tmp_path / "v2"
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(v2_root))
+    _write_odte(tmp_path / "cards", DAY, [])
+    _write_mc_watch(v2_root, DAY, [dict(sym="CRWV", playbook="⑤", side="做空", prev_close=40.75)])
+    _write_fake_v2_module(v2_root, (
+        "def judge_playbook_entry(playbook, bars, ctx, cfg=None):\n"
+        "    return {'state': '可以做', 'entry_px': 42.1, 'stop': 44.9, 'reason': 'fake', 'rule_id': 'M_S5_UNDERWATER_REJECT'}\n"
+    ))
+    for name in list(sys.modules):
+        if name == "intraday" or name.startswith("intraday."):
+            sys.modules.pop(name, None)
+    c = a.load_card(DAY)
+    assert [(pb["sym"], pb["playbook"]) for pb in c.v2_playbooks] == [("CRWV", "⑤")]
+    priv = []
+    e = a.Engine(c, lambda ts, txt: True, [], send_private=lambda ts, txt: priv.append(txt) or True)
+    e.run_playbooks(at("10:05"), {"CRWV": {"last_price": 42.1}}, {"CRWV": _rth_bars(DAY, "09:30", [43.0, 44.5, 42.1])})
+    e.flush(at("10:05")) if hasattr(e, "flush") else None
+    sent = "\n".join(priv) + json.dumps(e.state, ensure_ascii=False, default=str)
+    assert "「主要矛盾选票 · 剧本⑤」 CRWV 可以做（做空）" in sent

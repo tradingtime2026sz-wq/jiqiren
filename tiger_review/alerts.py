@@ -188,15 +188,50 @@ def _watch_path(day: date) -> Path | None:
     return (root / "data" / str(day) / "watch.json") if root is not None else None
 
 
-def watch_mtime(day: date) -> float | None:
-    """当天 v2 watch.json 的改动时间；未开启或没有文件返回 None。"""
-    path = _watch_path(day)
-    if path is None:
-        return None
+MC_SIDE_CODES = {"做多": ("①", "②", "④"), "做空": ("⑤", "⑥")}
+
+
+def _mc_watch_path(day: date) -> Path | None:
+    """主要矛盾选票（萬里 12-14）写的当天剧本：v2 当天目录下单独一个文件，v2 不写它。"""
+    root = _v2_root()
+    return (root / "data" / str(day) / "main_contradiction_watch.json") if root is not None else None
+
+
+def _load_mc_watch(day: date) -> list[dict]:
+    """读主要矛盾选票给的剧本：方向由主要矛盾定，剧本必须和方向一致；读不出返回空表。"""
+    path = _mc_watch_path(day)
+    if path is None or not path.exists():
+        return []
     try:
-        return path.stat().st_mtime
-    except OSError:
-        return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict) or raw.get("schema") != "main-contradiction-watch.v1":
+        return []
+    out: list[dict] = []
+    for i, pb in enumerate(raw.get("playbooks") or []):
+        if not isinstance(pb, dict):
+            continue
+        sym = str(pb.get("sym") or "").upper().strip()
+        code = str(pb.get("playbook") or "").strip()
+        side = str(pb.get("side") or "").strip()
+        if not sym or sym in INDEX_NO_TRADE or code not in MC_SIDE_CODES.get(side, ()):
+            continue
+        out.append({**pb, "sym": sym, "playbook": code, "side": side, "source": "主要矛盾", "rank": -1000 + i})
+    return out
+
+
+def watch_mtime(day: date) -> float | None:
+    """当天 v2 watch.json 与主要矛盾选票剧本文件里较新的改动时间；都没有返回 None。"""
+    times = []
+    for path in (_watch_path(day), _mc_watch_path(day)):
+        if path is None:
+            continue
+        try:
+            times.append(path.stat().st_mtime)
+        except OSError:
+            pass
+    return max(times) if times else None
 
 
 def _load_judge_playbook_entry():
@@ -346,6 +381,15 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
         except (OSError, ValueError):
             watch_invalid = True
 
+    # 主要矛盾选票（萬里 12-14）：同一只票方向以主要矛盾为准——它说做空的票，作战卡和 v2 的接多都撤掉
+    mc_pbs = _load_mc_watch(day) if manual is None else []
+    mc_side = {pb["sym"]: pb["side"] for pb in mc_pbs}
+    if mc_pbs:
+        pins = [p for p in pins if mc_side.get(p["sym"]) != "做空"]
+        if watch_data is None:
+            watch_data = {"schema": "odte-intraday-alerts.v1", "playbooks": [], "pin_catch": {}, "panic_put": {}, "session": {}}
+            watch_invalid = False
+
     if watch_data is None:
         return Card(day, panic, rules, pins, underlyings,
                     panic.get("premarket") or {}, session.get("main_window", ["09:30", "10:30"]),
@@ -370,10 +414,15 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
     for p in (w_catch.get("names") or []):
         if isinstance(p, dict) and p.get("sym") and p.get("side", "Call") == "Call":
             s_u = str(p["sym"]).upper().strip()
-            if s_u and s_u not in INDEX_NO_TRADE:
+            if s_u and s_u not in INDEX_NO_TRADE and mc_side.get(s_u) != "做空":
                 w_pin_by_sym[s_u] = p
 
     raw_playbooks = [p for p in (watch_data.get("playbooks") or []) if isinstance(p, dict) and p.get("sym")]
+    if mc_side:
+        raw_playbooks = mc_pbs + [
+            p for p in raw_playbooks
+            if mc_side.get(str(p.get("sym") or "").upper().strip()) in (None, str(p.get("side") or "").strip())
+        ]
     indexed_playbooks = sorted(
         enumerate(raw_playbooks),
         key=lambda kv: (number(kv[1].get("rank")) if number(kv[1].get("rank")) is not None else 9999.0, kv[0]),
@@ -429,7 +478,7 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
             entry = dict(pb)
             entry["sym"] = sym
             entry["playbook"] = pb_code
-            entry["source"] = "v2"
+            entry["source"] = pb.get("source") or "v2"
             entry["cost_gate_atr"] = number(pb.get("cost_gate_atr"))
             entry["card_ref"] = card_ref
             v2_playbooks.append(entry)
@@ -915,7 +964,8 @@ class Engine:
             cost_gate = self._eval_cost_gate(sym, spot, number(pb.get("atr")), pb.get("cost_gate_atr"), at.date())
             cg_line = _format_cost_gate(cost_gate)
             is_s6_pending = playbook_observe_only(pb)
-            prefix_tag = f"「投研闭环·试跑 · 剧本{pb_code}」" + ("「⑥ 待定，仅观察」" if is_s6_pending else "")
+            pb_label = "主要矛盾选票" if pb.get("source") == "主要矛盾" else "投研闭环·试跑"
+            prefix_tag = f"「{pb_label} · 剧本{pb_code}」" + ("「⑥ 待定，仅观察」" if is_s6_pending else "")
             if res_state == "可以做":
                 headline = f"{prefix_tag} {sym} 可以做（{side}）"
             elif res_state == "剧本破了":
@@ -944,7 +994,7 @@ class Engine:
                 price=entry_px if entry_px is not None else float(sym_bars[-1]["close"]),
                 stop=stop_px,
                 cost_gate=cost_gate,
-                source="v2",
+                source=pb.get("source") or "v2",
                 card_ref=pb.get("card_ref") or {},
             )
 
