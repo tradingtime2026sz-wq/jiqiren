@@ -188,7 +188,104 @@ def _watch_path(day: date) -> Path | None:
     return (root / "data" / str(day) / "watch.json") if root is not None else None
 
 
-MC_SIDE_CODES = {"做多": ("①", "②", "④"), "做空": ("⑤", "⑥")}
+LEVEL_CODE = "位"
+MC_SIDE_CODES = {"做多": ("①", "②", "④", LEVEL_CODE), "做空": ("⑤", "⑥", LEVEL_CODE)}
+LEVEL_BREAK_BARS = 5
+LEVEL_STOP_PAD = 0.002
+LEVEL_LAST_ENTRY = "15:00"
+
+
+def _level_zone(pb: dict) -> tuple[float, float] | None:
+    z = pb.get("zone")
+    if not isinstance(z, (list, tuple)) or len(z) != 2:
+        return None
+    lo, hi = number(z[0]), number(z[1])
+    if lo is None or hi is None or not 0 < lo < hi:
+        return None
+    return lo, hi
+
+
+def _rth_bars(bars: list[dict]) -> list[dict]:
+    return [b for b in bars if "09:30" <= str(b.get("time_key", ""))[11:16] < "16:00"]
+
+
+def _running_vwap(bars: list[dict]) -> list[float]:
+    pv = vol = 0.0
+    out = []
+    for b in bars:
+        v = float(b.get("volume") or 0)
+        tp = (float(b["high"]) + float(b["low"]) + float(b["close"])) / 3
+        pv += tp * v
+        vol += v
+        out.append(pv / vol if vol > 0 else tp)
+    return out
+
+
+def _market_note(qqq_bars: list[dict], short: bool) -> str:
+    rth = _rth_bars(qqq_bars or [])
+    if not rth:
+        return "大盘：QQQ 分钟线没取到。"
+    vw = _running_vwap(rth)[-1]
+    c = float(rth[-1]["close"])
+    gap = (c - vw) / vw
+    where = "上" if gap >= 0 else "下"
+    good = (gap < 0) if short else (gap >= 0)
+    return f"大盘：QQQ {c:.2f} 在均价线{where} {abs(gap):.1%}（{'顺风' if good else '逆风，自己掂量'}）。"
+
+
+def judge_level_entry(pb: dict, bars: list[dict], ctx: dict) -> dict:
+    """主要矛盾选票「到位」（萬里 12-15）：方向先由基本面推出的主要矛盾定死，技术面只管在哪进场。
+
+    做空（受损侧）：反抽碰到压力区 → 之后 1 分钟收回当天均价线下、且跌回压力区下沿下 = 受阻，可以做；
+        止损放碰区以来最高点上方。碰区后、进场前连续 5 根 1 分钟收在压力区上沿上 = 压力被站上，作废。
+    做多（受益侧）：回踩碰到支撑区 → 之后 1 分钟收回均价线上、且站回支撑区上沿上 = 企稳，可以做；
+        止损放碰区以来最低点下方。连续 5 根收在支撑区下沿下 = 支撑被打穿，作废。
+    进场后碰止损也报「剧本破了」。15:00 后不再给新的「可以做」。大盘只标顺风逆风，不拦。"""
+    zone = _level_zone(pb)
+    rth = _rth_bars(bars)
+    if zone is None or not rth:
+        return {"state": ""}
+    lo, hi = zone
+    short = str(pb.get("side") or "") == "做空"
+    vw = _running_vwap(rth)
+    where = "压力区" if short else "支撑区"
+    zone_txt = f"{where} {lo:.2f}–{hi:.2f}" + (f"（{pb.get('level_note')}）" if pb.get("level_note") else "")
+    state, touch_hm, ext, streak, entry, stop, entry_hm = "", "", None, 0, None, None, ""
+    for i, b in enumerate(rth):
+        h, l, c = float(b["high"]), float(b["low"]), float(b["close"])
+        hm = str(b["time_key"])[11:16]
+        if state == "可以做":
+            if (h >= stop) if short else (l <= stop):
+                return {"state": "剧本破了", "entry_px": entry, "stop": stop, "rule_id": "MC_LEVEL",
+                        "reason": f"{hm} 碰到止损 {stop:.2f}（{entry_hm} {entry:.2f} 进的），这一笔结束。"}
+            continue
+        beyond = (c > hi) if short else (c < lo)
+        streak = streak + 1 if beyond else 0
+        if streak >= LEVEL_BREAK_BARS:
+            return {"state": "剧本破了", "rule_id": "MC_LEVEL",
+                    "reason": f"{hm} 已连续 {LEVEL_BREAK_BARS} 根 1 分钟收在{zone_txt}{'上方' if short else '下方'}，这个位今天不算数了。"}
+        if state == "":
+            if (h >= lo) if short else (l <= hi):
+                state, touch_hm, ext = "等确认", hm, (h if short else l)
+            continue
+        ext = max(ext, h) if short else min(ext, l)
+        ok = (c < vw[i] and c < lo) if short else (c > vw[i] and c > hi)
+        if ok and hm < LEVEL_LAST_ENTRY:
+            state, entry, entry_hm = "可以做", c, hm
+            stop = round(ext * (1 + LEVEL_STOP_PAD), 2) if short else round(ext * (1 - LEVEL_STOP_PAD), 2)
+    mkt = _market_note(ctx.get("qqq_bars") or [], short)
+    if state == "等确认":
+        act = (f"等 1 分钟收回均价线下、跌回 {lo:.2f} 下再空；连续 {LEVEL_BREAK_BARS} 根收在 {hi:.2f} 上就作废。" if short else
+               f"等 1 分钟收回均价线上、站回 {hi:.2f} 上再多；连续 {LEVEL_BREAK_BARS} 根收在 {lo:.2f} 下就作废。")
+        return {"state": "等确认", "rule_id": "MC_LEVEL", "action": act,
+                "reason": f"{touch_hm} {'反抽' if short else '回踩'}碰到{zone_txt}，到目前{'最高' if short else '最低'} {ext:.2f}。{mkt}"}
+    if state == "可以做":
+        risk = abs(stop - entry) / entry
+        return {"state": "可以做", "entry_px": entry, "stop": stop, "rule_id": "MC_LEVEL",
+                "reason": (f"{touch_hm} {'反抽' if short else '回踩'}碰到{zone_txt}，{'最高' if short else '最低'} {ext:.2f}；"
+                           f"{entry_hm} 收 {entry:.2f}，{'回到均价线下、跌回压力区下沿下：受阻确认' if short else '回到均价线上、站回支撑区上沿上：企稳确认'}。"
+                           f"止损距离 {risk:.1%}。{mkt}")}
+    return {"state": ""}
 
 
 def _mc_watch_path(day: date) -> Path | None:
@@ -216,6 +313,8 @@ def _load_mc_watch(day: date) -> list[dict]:
         code = str(pb.get("playbook") or "").strip()
         side = str(pb.get("side") or "").strip()
         if not sym or sym in INDEX_NO_TRADE or code not in MC_SIDE_CODES.get(side, ()):
+            continue
+        if code == LEVEL_CODE and _level_zone(pb) is None:
             continue
         out.append({**pb, "sym": sym, "playbook": code, "side": side, "source": "主要矛盾", "rank": -1000 + i})
     return out
@@ -471,7 +570,7 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
                 "cost_gate_atr": number(pb.get("cost_gate_atr")),
                 "card_ref": card_ref,
             }
-        elif pb_code in ("①", "②", "④", "⑤", "⑥"):
+        elif pb_code in ("①", "②", "④", "⑤", "⑥") or (pb_code == LEVEL_CODE and pb.get("source") == "主要矛盾"):
             if (sym, pb_code) in seen_v2_pb:
                 continue
             seen_v2_pb.add((sym, pb_code))
@@ -907,15 +1006,16 @@ class Engine:
 
     def run_playbooks(self, at: datetime, quotes: dict[str, dict], bars: dict[str, list[dict]],
                       prior_closes: dict[str, list[float]] | None = None) -> None:
-        judge_fn = self._get_judge_fn()
-        if judge_fn is None:
-            return
+        judge_fn = self._get_judge_fn() if any(pb.get("playbook") != LEVEL_CODE for pb in self.card.v2_playbooks) else None
         qqq_bars = bars.get("QQQ", [])
         for pb in self.card.v2_playbooks:
             sym = pb["sym"]
             pb_code = str(pb.get("playbook") or "")
             sym_bars = bars.get(sym, [])
             if not sym_bars:
+                continue
+            fn = judge_level_entry if pb_code == LEVEL_CODE else (lambda code, b, ctx: judge_fn(code, b, ctx))
+            if pb_code != LEVEL_CODE and judge_fn is None:
                 continue
             pb_state = self.state.setdefault("playbooks", {}).setdefault(f"{sym}:{pb_code}", {})
             last_tk = sym_bars[-1]["time_key"]
@@ -941,13 +1041,14 @@ class Engine:
                 "stop_hint": pb.get("stop"),
             }
             try:
-                res = judge_fn(pb_code, sym_bars, day_ctx)
+                res = fn(pb if pb_code == LEVEL_CODE else pb_code, sym_bars, day_ctx)
             except Exception as exc:  # noqa: BLE001
                 log(f"{sym} 剧本{pb_code} 判定出错：{type(exc).__name__}: {exc}")
                 continue
             if not isinstance(res, dict):
                 continue
             res_state = str(res.get("state") or "")
+            side = str(pb.get("side") or "")
             if res_state not in ("等确认", "可以做", "剧本破了"):
                 continue
             trans_key = f"pb:{sym}:{pb_code}:{res_state}"
@@ -959,13 +1060,13 @@ class Engine:
             stop_px = number(res.get("stop"))
             reason = str(res.get("reason") or "")
             rule_id = str(res.get("rule_id") or pb.get("rule_id") or "")
-            side = str(pb.get("side") or "")
             spot = number(quotes.get(sym, {}).get("last_price")) or entry_px or float(sym_bars[-1]["close"])
             cost_gate = self._eval_cost_gate(sym, spot, number(pb.get("atr")), pb.get("cost_gate_atr"), at.date())
-            cg_line = _format_cost_gate(cost_gate)
+            cg_line = _format_cost_gate(cost_gate) if (pb_code != LEVEL_CODE or pb.get("cost_gate_atr") is not None) else ""
             is_s6_pending = playbook_observe_only(pb)
             pb_label = "主要矛盾选票" if pb.get("source") == "主要矛盾" else "投研闭环·试跑"
-            prefix_tag = f"「{pb_label} · 剧本{pb_code}」" + ("「⑥ 待定，仅观察」" if is_s6_pending else "")
+            pb_name = ("反抽到压力位" if side == "做空" else "回踩到支撑位") if pb_code == LEVEL_CODE else f"剧本{pb_code}"
+            prefix_tag = f"「{pb_label} · {pb_name}」" + ("「⑥ 待定，仅观察」" if is_s6_pending else "")
             if res_state == "可以做":
                 headline = f"{prefix_tag} {sym} 可以做（{side}）"
             elif res_state == "剧本破了":
@@ -977,11 +1078,18 @@ class Engine:
                 px_part = f"进场价约 {entry_px:.2f}" if entry_px is not None else "进场按触发价"
                 st_part = f"止损 {stop_px:.2f}" if stop_px is not None else f"止损参考 {pb.get('stop') or '见剧本'}"
                 lines.append(f"怎么做：{px_part}；{st_part}。")
+            elif res.get("action"):
+                lines.append(f"怎么做：{res['action']}")
             elif pb.get("entry_action") or pb.get("stop"):
                 lines.append(f"怎么做：{pb.get('entry_action', '')}；止损 {pb.get('stop', '')}。")
             if reason:
                 lines.append(f"为什么：{reason}")
-            lines.append(cg_line)
+            if pb.get("source") == "主要矛盾" and (pb.get("card_ref") or {}).get("thesis"):
+                lines.append(f"方向：{pb['card_ref']['thesis']}（{'受损侧' if side == '做空' else '受益侧'}）")
+            if pb.get("mood"):
+                lines.append(f"情绪：{pb['mood']}")
+            if cg_line:
+                lines.append(cg_line)
             self.emit(trans_key, at, lines, private=True)
             self._record_trigger(
                 trans_key,
@@ -1428,7 +1536,7 @@ class Engine:
             if (sym, pb_code) not in seen_pairs:
                 seen_pairs.add((sym, pb_code))
                 watched.append((sym, pb_code, str(pb.get("rule_id") or ""), str(pb.get("side") or ""),
-                                number(pb.get("cost_gate_atr")), "v2", pb.get("card_ref") or {}))
+                                number(pb.get("cost_gate_atr")), pb.get("source") or "v2", pb.get("card_ref") or {}))
         for pin in self.card.pins:
             sym = pin["sym"]
             if (sym, "③") not in seen_pairs:

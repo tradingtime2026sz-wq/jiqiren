@@ -941,3 +941,79 @@ def test_main_contradiction_alone_activates_playbooks_and_labels_alert(tmp_path,
     e.flush(at("10:05")) if hasattr(e, "flush") else None
     sent = "\n".join(priv) + json.dumps(e.state, ensure_ascii=False, default=str)
     assert "「主要矛盾选票 · 剧本⑤」 CRWV 可以做（做空）" in sent
+
+
+# ---------------------------------------------------------------------------
+# 主要矛盾选票「到位」（萬里 12-15）：方向由主要矛盾定，受损侧反抽到压力位受阻做空，受益侧回踩支撑企稳做多
+# ---------------------------------------------------------------------------
+def _states(pb: dict, bars: list[dict]) -> list[tuple[str, str]]:
+    out, seen = [], ""
+    for i in range(1, len(bars) + 1):
+        r = a.judge_level_entry(pb, bars[:i], {"qqq_bars": []})
+        if r["state"] and r["state"] != seen:
+            seen = r["state"]
+            out.append((bars[i - 1]["time_key"][11:16], seen))
+    return out
+
+
+def test_level_short_touch_reject_then_stop():
+    pb = {"sym": "CRWV", "side": "做空", "zone": [42.5, 46.1]}
+    closes = [40.5, 41.0, 42.0, 43.0, 44.0, 44.5, 44.0, 43.5, 43.0, 42.5, 42.0, 41.5]
+    bars = _rth_bars(DAY, "09:30", closes)
+    assert _states(pb, bars) == [("09:32", "等确认"), ("09:40", "可以做")]
+    r = a.judge_level_entry(pb, bars, {"qqq_bars": []})
+    assert r["entry_px"] == 42.0 and r["stop"] == round(45.0 * 1.002, 2)
+    up = _rth_bars(DAY, "09:42", [43.0, 44.0, 45.0])
+    r = a.judge_level_entry(pb, bars + up, {"qqq_bars": []})
+    assert r["state"] == "剧本破了" and "碰到止损" in r["reason"]
+
+
+def test_level_short_zone_taken_out_and_long_mirror():
+    pb = {"sym": "X", "side": "做空", "zone": [41.0, 41.6]}
+    bars = _rth_bars(DAY, "09:30", [40.5, 41.0, 42.0, 42.2, 42.4, 42.6, 42.8, 40.0])
+    assert _states(pb, bars) == [("09:30", "等确认"), ("09:36", "剧本破了")]
+    pb = {"sym": "AVGO", "side": "做多", "zone": [336.0, 340.0]}
+    bars = _rth_bars(DAY, "09:30", [346.0, 343.0, 340.0, 338.0, 337.0, 338.0, 339.0, 341.0, 343.0])
+    st = _states(pb, bars)
+    assert st[0] == ("09:32", "等确认") and st[1][1] == "可以做"
+    r = a.judge_level_entry(pb, bars, {"qqq_bars": []})
+    assert r["stop"] == round(336.5 * (1 - 0.002), 2) and r["entry_px"] > 340.0
+
+
+def test_level_late_entry_blocked_and_bad_zone_dropped(tmp_path, monkeypatch):
+    pb = {"sym": "X", "side": "做空", "zone": [42.5, 46.1]}
+    bars = _rth_bars(DAY, "14:55", [41.0, 43.0, 44.0, 44.0, 43.0, 42.5, 42.0, 41.5, 41.0])
+    assert _states(pb, bars) == [("14:56", "等确认")]   # 15:00 后跌回来也不再给「可以做」
+    monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
+    v2_root = tmp_path / "v2"
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(v2_root))
+    _write_odte(tmp_path / "cards", DAY, [])
+    _write_mc_watch(v2_root, DAY, [
+        dict(sym="CRWV", playbook="位", side="做空"),                       # 没价位区：丢
+        dict(sym="IREN", playbook="位", side="做空", zone=[13.9, 12.2]),    # 上下沿反了：丢
+        dict(sym="AVGO", playbook="位", side="做多", zone=[336.0, 340.0]),
+    ])
+    assert [(pb["sym"], pb["playbook"]) for pb in a.load_card(DAY).v2_playbooks] == [("AVGO", "位")]
+
+
+def test_level_alert_runs_without_v2_judge_and_labels(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
+    v2_root = tmp_path / "v2"
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(v2_root))
+    monkeypatch.setattr(a, "_load_judge_playbook_entry", lambda: (_ for _ in ()).throw(AssertionError("不该加载 v2 判定")))
+    _write_odte(tmp_path / "cards", DAY, [])
+    _write_mc_watch(v2_root, DAY, [dict(sym="CRWV", playbook="位", side="做空", zone=[42.5, 46.1],
+                                        level_note="周五开盘与最高", mood="散户在抄底",
+                                        card_ref={"thesis": "AI 基建按谁出钱重新定价"})])
+    c = a.load_card(DAY)
+    priv = []
+    e = a.Engine(c, lambda ts, txt: True, [], send_private=lambda ts, txt: priv.append(txt) or True)
+    closes = [40.5, 41.0, 42.0, 43.0, 44.0, 44.5, 44.0, 43.5, 43.0, 42.5, 42.0]
+    bars = _rth_bars(DAY, "09:30", closes)
+    for i in range(3, len(bars) + 1):
+        e.run_playbooks(at(bars[i - 1]["time_key"][11:16]), {"CRWV": {"last_price": closes[i - 1]}}, {"CRWV": bars[:i]})
+    text = "\n".join(priv)
+    assert "「主要矛盾选票 · 反抽到压力位」 CRWV 等确认（做空）" in text
+    assert "「主要矛盾选票 · 反抽到压力位」 CRWV 可以做（做空）" in text
+    assert "方向：AI 基建按谁出钱重新定价（受损侧）" in text and "情绪：散户在抄底" in text
+    assert "周五开盘与最高" in text and "跨式成本门" not in text
