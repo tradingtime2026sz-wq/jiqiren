@@ -1017,3 +1017,71 @@ def test_level_alert_runs_without_v2_judge_and_labels(tmp_path, monkeypatch):
     assert "「主要矛盾选票 · 反抽到压力位」 CRWV 可以做（做空）" in text
     assert "方向：AI 基建按谁出钱重新定价（受损侧）" in text and "情绪：散户在抄底" in text
     assert "周五开盘与最高" in text and "跨式成本门" not in text
+
+
+# ---------------------------------------------------------------------------
+# 验证节点开关（萬里 12-16「接上」）：早上写的「如果 ORCL 站稳 105.5 → 空单全停」，盘中走到就停
+# ---------------------------------------------------------------------------
+def _run_switch_day(tmp_path, monkeypatch, switches):
+    monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
+    v2_root = tmp_path / "v2"
+    monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(v2_root))
+    monkeypatch.setattr(a, "_load_judge_playbook_entry", lambda: (_ for _ in ()).throw(AssertionError("不该加载 v2 判定")))
+    _write_odte(tmp_path / "cards", DAY, [])
+    path = _write_mc_watch(v2_root, DAY, [
+        dict(sym="CRWV", playbook="位", side="做空", zone=[42.5, 46.1]),
+        dict(sym="NVDA", playbook="位", side="做空", zone=[127.0, 129.0]),
+        dict(sym="AVGO", playbook="位", side="做多", zone=[336.0, 340.0]),
+    ])
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["switches"] = switches
+    path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    c = a.load_card(DAY)
+    grp, priv = [], []
+    e = a.Engine(c, lambda ts, txt: grp.append(txt) or True, [], send_private=lambda ts, txt: priv.append(txt) or True)
+    series = {
+        "CRWV": _rth_bars(DAY, "09:30", [40.5, 41.0, 42.0, 43.0, 44.0, 44.5, 44.0, 43.5, 43.0, 42.5, 42.0, 41.5]
+                          + [41.5] * 8 + [43.0, 44.0, 45.0, 46.0]),
+        "ORCL": _rth_bars(DAY, "09:30", [104.0] * 12 + [106.0] * 12),
+        "NVDA": _rth_bars(DAY, "09:30", [124.0] * 18 + [127.0, 128.0, 123.0, 123.0, 123.0, 123.0]),
+        "AVGO": _rth_bars(DAY, "09:30", [346.0] * 24),
+        "QQQ": _rth_bars(DAY, "09:30", [600.0] * 24),
+    }
+    for k in range(24):
+        hm = series["QQQ"][k]["time_key"][11:16]
+        bars = {s: [b for b in v[:k + 1] if b["time_key"][11:16] <= hm] for s, v in series.items()}
+        if "ORCL" not in c.v2_k1m_syms:
+            bars.pop("ORCL")
+        e.step(at(hm), {}, bars)
+    return c, e, grp, priv
+
+
+def test_mc_switch_halts_new_entries_keeps_entered_stop(tmp_path, monkeypatch):
+    c, e, grp, priv = _run_switch_day(tmp_path, monkeypatch, [
+        {"sym": "ORCL", "dir": "站上", "level": 105.5, "stop_side": "做空", "note": "市场认收入，空单全停"},
+        {"sym": "ORCL", "dir": "往上", "level": 105.5, "stop_side": "做空"},      # 方向写错：丢
+        {"sym": "MU", "dir": "跌破", "level": 700, "stop_side": "空单"},          # 停哪边写错：丢
+        {"sym": "MU", "dir": "跌破", "stop_side": "做多"},                        # 没价位：丢
+    ])
+    assert [(s["sym"], s["dir"], s["level"], s["stop_side"]) for s in c.mc_switches] == [("ORCL", "站上", 105.5, "做空")]
+    assert "ORCL" in c.v2_k1m_syms                       # 开关要看的票自动订阅
+    text = "\n".join(priv)
+    head = "「主要矛盾选票 · 验证节点」 ORCL 站稳 105.50 上方：做空的新进场停了"
+    assert head in text and "（NVDA）" in text and "已经进场的 CRWV 照旧按止损报" in text
+    assert "09:42–09:46 连续 5 根" in text and "市场认收入，空单全停" in text
+    assert sum(head in g for g in grp) == 1               # 群里也说一次
+    assert "NVDA 等确认" not in text and "NVDA 可以做" not in text
+    assert "CRWV 可以做（做空）" in text and "CRWV 剧本破了" in text   # 已进场的照旧盯到止损
+    assert e.state["mc_switches"]["ORCL:站上:105.5"]["hit_at"] == "09:46"
+    rows = [json.loads(x) for x in (tmp_path / "v2" / "data" / str(DAY) / "triggers_live.jsonl").read_text().splitlines()]
+    sw_rows = [r for r in rows if r["rule_id"] == "MC_SWITCH"]
+    assert len(sw_rows) == 1 and sw_rows[0]["card_ref"]["halted"] == ["NVDA"]
+
+
+def test_mc_switch_absent_or_not_reached_changes_nothing(tmp_path, monkeypatch):
+    _, _, _, priv = _run_switch_day(tmp_path, monkeypatch, [])
+    assert "NVDA 可以做（做空）" in "\n".join(priv)          # 没开关：照常提醒
+    _, e, _, priv = _run_switch_day(tmp_path / "b", monkeypatch, [
+        {"sym": "ORCL", "dir": "站上", "level": 107, "stop_side": "做空"}])
+    text = "\n".join(priv)
+    assert "验证节点" not in text and "NVDA 可以做（做空）" in text and not e.state.get("mc_switches")

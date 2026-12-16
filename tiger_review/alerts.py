@@ -194,6 +194,11 @@ MC_SIDE_CODES = {"做多": ("①", "②", "④", LEVEL_CODE), "做空": ("⑤", 
 LEVEL_BREAK_BARS = 5
 LEVEL_STOP_PAD = 0.002
 LEVEL_LAST_ENTRY = "15:00"
+# 验证节点开关（萬里 12-16「接上」）：早上写的「如果 X 站稳 / 跌穿某价 → 某边全停」，
+# 连续 SWITCH_BARS 根 1 分钟收在线外才算走到这一支（和「到位」作废同一口径）。
+SWITCH_BARS = 5
+SWITCH_DIRS = ("站上", "跌破")
+SWITCH_SIDES = ("做多", "做空", "全部")
 
 
 def _level_zone(pb: dict) -> tuple[float, float] | None:
@@ -319,6 +324,33 @@ def _load_mc_watch(day: date) -> list[dict]:
             continue
         out.append({**pb, "sym": sym, "playbook": code, "side": side, "source": "主要矛盾", "rank": -1000 + i})
     return out
+
+
+def _load_mc_switches(day: date) -> list[dict]:
+    """读主要矛盾选票早上写的验证节点「停」分支：某只票站上 / 跌破某价 → 停掉一边的新进场；读不出返回空表。"""
+    path = _mc_watch_path(day)
+    if path is None or not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict) or raw.get("schema") != "main-contradiction-watch.v1":
+        return []
+    out: dict[str, dict] = {}
+    for sw in raw.get("switches") or []:
+        if not isinstance(sw, dict):
+            continue
+        sym = str(sw.get("sym") or "").upper().strip()
+        how = str(sw.get("dir") or "").strip()
+        level = number(sw.get("level"))
+        stop_side = str(sw.get("stop_side") or "").strip()
+        if not sym or how not in SWITCH_DIRS or level is None or level <= 0 or stop_side not in SWITCH_SIDES:
+            continue
+        key = f"{sym}:{how}:{level:g}"
+        out[key] = {"key": key, "sym": sym, "dir": how, "level": float(level),
+                    "stop_side": stop_side, "note": str(sw.get("note") or "").strip()}
+    return list(out.values())
 
 
 def watch_mtime(day: date) -> float | None:
@@ -488,6 +520,7 @@ class Card:
     watch_invalid: bool = False
     market_scripts: dict[str, dict] = field(default_factory=dict)
     attack_puts: list[dict] = field(default_factory=list)
+    mc_switches: list[dict] = field(default_factory=list)
 
 
 def load_card(day: date, manual: list[dict] | None = None, source: Path | None = None) -> Card:
@@ -546,6 +579,7 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
     # 主要矛盾选票（萬里 12-14）：同一只票方向以主要矛盾为准——它说做空的票，作战卡和 v2 的接多都撤掉
     mc_pbs = _load_mc_watch(day) if manual is None else []
     mc_side = {pb["sym"]: pb["side"] for pb in mc_pbs}
+    mc_switches = _load_mc_switches(day) if mc_pbs else []
     market_scripts = _parse_market_scripts(raw) if manual is None else {}
     attack_puts = _parse_attack_puts(raw, mc_side) if manual is None else []
     if mc_pbs:
@@ -582,6 +616,15 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
             s_u = str(p["sym"]).upper().strip()
             if s_u and s_u not in INDEX_NO_TRADE and mc_side.get(s_u) != "做空":
                 w_pin_by_sym[s_u] = p
+
+    kept_switches: list[dict] = []
+    for sw in mc_switches:          # 验证节点开关要看的票先占订阅位，排在剧本前面
+        if sw["sym"] not in k1m_syms:
+            if len(k1m_syms) >= 12:
+                log(f"验证节点开关没盯（已达 12 只上限）：{sw['sym']} {sw['dir']} {sw['level']:g}")
+                continue
+            k1m_syms.add(sw["sym"])
+        kept_switches.append(sw)
 
     raw_playbooks = [p for p in (watch_data.get("playbooks") or []) if isinstance(p, dict) and p.get("sym")]
     if mc_side:
@@ -695,6 +738,7 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
         watch_invalid=False,
         market_scripts=market_scripts,
         attack_puts=attack_puts,
+        mc_switches=kept_switches,
     )
 
 
@@ -1072,6 +1116,8 @@ class Engine:
             self.panic(at, quotes)
         if "09:30" <= hm <= "16:00" and self.card.market_scripts:
             self.check_market_scripts(at, bars)
+        if "09:30" <= hm <= "16:00" and self.card.mc_switches:
+            self.check_mc_switches(at, bars)
         if "09:30" <= hm <= self.card.flat_by:
             if self.card.attack_puts:
                 self.check_attack_puts(at, bars, prior_closes)
@@ -1080,6 +1126,71 @@ class Engine:
             if self.card.v2_playbooks:
                 self.run_playbooks(at, quotes, bars, prior_closes)
         self.save()
+
+    def _mc_halted(self, side: str) -> bool:
+        """主要矛盾选票这一边是否已被验证节点开关停掉新进场。"""
+        return any(v.get("stop_side") in ("全部", side) for v in (self.state.get("mc_switches") or {}).values())
+
+    def check_mc_switches(self, at: datetime, bars: dict[str, list[dict]]) -> None:
+        """主要矛盾选票的验证节点开关（萬里 12-16「接上」）：早上写的「如果 X 站稳某价 → 某边全停」。
+
+        连续 SWITCH_BARS 根 1 分钟收在线外才算走到这一支。走到后：主要矛盾选票里这一边还没进场的票
+        不再给新信号，已进场的照旧按各自止损报；私聊和群各说一次，开关当天不复原。
+        """
+        sw_state = self.state.setdefault("mc_switches", {})
+        for sw in self.card.mc_switches:
+            if sw["key"] in sw_state:
+                continue
+            sb = _rth_bars(bars.get(sw["sym"]) or [])
+            level, up = sw["level"], sw["dir"] == "站上"
+            streak, first_hm, hit = 0, "", None
+            for b in sb:
+                c = float(b["close"])
+                if (c >= level) if up else (c < level):
+                    streak += 1
+                    if streak == 1:
+                        first_hm = str(b["time_key"])[11:16]
+                    if streak >= SWITCH_BARS:
+                        hit = (first_hm, str(b["time_key"])[11:16], c)
+                        break
+                else:
+                    streak = 0
+            if hit is None:
+                continue
+            stop_side = sw["stop_side"]
+            sw_state[sw["key"]] = {"hit_at": hit[1], "close": hit[2], "stop_side": stop_side}
+            hit_pbs = [pb for pb in self.card.v2_playbooks
+                       if pb.get("source") == "主要矛盾" and stop_side in ("全部", pb.get("side"))]
+            entered = sorted({pb["sym"] for pb in hit_pbs
+                              if f"pb:{pb['sym']}:{pb['playbook']}:可以做" in self.state["sent"]})
+            halted = sorted({pb["sym"] for pb in hit_pbs} - set(entered))
+            for pb in hit_pbs:
+                if pb["sym"] in entered:
+                    continue
+                for st in ("等确认", "可以做"):
+                    for pre in ("pb:", "grp:pb:"):
+                        self.state["pending"].pop(f"{pre}{pb['sym']}:{pb['playbook']}:{st}", None)
+            side_txt = "做多和做空" if stop_side == "全部" else stop_side
+            where = "上方" if up else "下方"
+            head = f"{sw['sym']} 站稳 {level:.2f} 上方" if up else f"{sw['sym']} 跌穿 {level:.2f}"
+            act = (f"怎么做：主要矛盾选票里{side_txt}的票今天不再给新进场"
+                   + (f"（{'、'.join(halted)}）" if halted else "") + "；"
+                   + (f"已经进场的 {'、'.join(entered)} 照旧按止损报，要不要提前走自己掂量。" if entered
+                      else "目前没有已进场的单子。"))
+            why = (f"为什么：{hit[0]}–{hit[1]} 连续 {SWITCH_BARS} 根 1 分钟收在 {level:.2f} {where}（最新 {hit[2]:.2f}），"
+                   "走到了早上写的「停」那一支" + (f"：{sw['note']}" if sw["note"] else "。"))
+            lines = [f"「主要矛盾选票 · 验证节点」 {head}：{side_txt}的新进场停了", act, why]
+            self.emit(f"mcsw:{sw['key']}", at, lines, private=True)
+            self.emit(f"grp:mcsw:{sw['key']}", at, lines, private=False)
+            if self.card.v2_active:
+                jsonl_sent = self.state.setdefault("jsonl_sent", [])
+                if f"mcsw:{sw['key']}" not in jsonl_sent:
+                    jsonl_sent.append(f"mcsw:{sw['key']}")
+                    _append_trigger_jsonl(self.card.day, {
+                        "at": at.isoformat(), "sym": sw["sym"], "playbook": "开关", "rule_id": "MC_SWITCH",
+                        "side": stop_side, "kind": "验证节点", "price": hit[2], "stop": None, "cost_gate": {},
+                        "source": "主要矛盾", "card_ref": {"note": sw["note"], "dir": sw["dir"], "level": level,
+                                                       "halted": halted, "entered": entered}})
 
     def check_market_scripts(self, at: datetime, bars: dict[str, list[dict]]) -> None:
         """作战卡大盘开关 A / B（萬里 12-16）：QQQ 只当开关不开指数仓，每条开关每天最多发群 1 次。
@@ -1258,6 +1369,9 @@ class Engine:
             pb_state["last_bar"] = last_tk
             if pb_state.get("broken"):
                 continue
+            if (pb.get("source") == "主要矛盾" and self._mc_halted(str(pb.get("side") or ""))
+                    and f"pb:{sym}:{pb_code}:可以做" not in self.state["sent"]):
+                continue   # 验证节点走到「停」那一支：没进场的不再给新信号，已进场的照旧盯止损
             prev_close = number(pb.get("prev_close"))
             if prev_close is None:
                 prev_close = number(quotes.get(sym, {}).get("prev_close_price"))
@@ -1905,6 +2019,7 @@ def replay(card: Card, daily: dict[str, list[dict]], pool: list[str],
     watch_syms = {"QQQ", *pool, *(p["sym"] for p in card.pins), *(p["sym"] for p in card.attack_puts)}
     if card.v2_active:
         watch_syms.update(pb["sym"] for pb in card.v2_playbooks)
+        watch_syms.update(sw["sym"] for sw in card.mc_switches)
         watch_syms.update(card.underlyings)
     series, prior_closes = {}, {}
     premarket_closes: dict[str, float] = {}
