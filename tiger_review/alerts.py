@@ -13,6 +13,7 @@ import math
 import os
 import re
 import socket
+import statistics
 import sys
 import time
 from dataclasses import dataclass, field
@@ -405,6 +406,66 @@ def parse_pins(value: str | None) -> list[dict] | None:
     return list(out.values())
 
 
+def _parse_market_scripts(raw: dict) -> dict[str, dict]:
+    """从 odte.json 的 scripts 解析大盘开关 A / B（QQQ 只当开关、不开指数仓）。"""
+    scripts = raw.get("scripts") if isinstance(raw, dict) else None
+    if not isinstance(scripts, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for key in ("a", "b"):
+        s = scripts.get(key)
+        if not isinstance(s, dict):
+            continue
+        lvl = number(s.get("level"))
+        how = str(s.get("dir") or "").strip()
+        if lvl is None or lvl <= 0 or how not in ("站上", "跌破", "守住", "压住"):
+            continue
+        out[key] = {
+            "key": key.upper(),
+            "name": str(s.get("name") or ""),
+            "dir": how,
+            "level": float(lvl),
+            "by": str(s.get("by") or "15:00")[:5],
+            "side": str(s.get("side") or "").strip(),
+        }
+    return out
+
+
+def _parse_attack_puts(raw: dict, mc_side: dict[str, str] | None = None) -> list[dict]:
+    """从 odte.json 的 attack 解析作战卡「可下」买 Put 标的（只盯明确破位/反抽受阻信号）。"""
+    attacks = raw.get("attack") if isinstance(raw, dict) else None
+    if not isinstance(attacks, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for a in attacks:
+        if not isinstance(a, dict):
+            continue
+        sym = str(a.get("sym") or "").upper().strip()
+        if not sym or sym in seen or sym in INDEX_NO_TRADE:
+            continue
+        if str(a.get("side") or "").strip() != "Put" or str(a.get("state") or "").strip() != "可下":
+            continue
+        if mc_side and mc_side.get(sym) == "做多":
+            continue
+        entry_lvl = number(a.get("entry_level"))
+        if entry_lvl is None or entry_lvl <= 0:
+            continue
+        seen.add(sym)
+        out.append({
+            "sym": sym,
+            "side": "Put",
+            "entry_level": float(entry_lvl),
+            "wrong_level": number(a.get("wrong_level")),
+            "prev_close": number(a.get("prev_close")),
+            "entry": str(a.get("entry") or ""),
+            "wrong": str(a.get("wrong") or ""),
+            "expiry": str(a.get("expiry") or ""),
+            "put_basis": str(a.get("put_basis") or ""),
+        })
+    return out
+
+
 @dataclass
 class Card:
     day: date
@@ -425,6 +486,8 @@ class Card:
     v2_active: bool = False
     odte_qqq_close: float | None = None
     watch_invalid: bool = False
+    market_scripts: dict[str, dict] = field(default_factory=dict)
+    attack_puts: list[dict] = field(default_factory=list)
 
 
 def load_card(day: date, manual: list[dict] | None = None, source: Path | None = None) -> Card:
@@ -483,6 +546,8 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
     # 主要矛盾选票（萬里 12-14）：同一只票方向以主要矛盾为准——它说做空的票，作战卡和 v2 的接多都撤掉
     mc_pbs = _load_mc_watch(day) if manual is None else []
     mc_side = {pb["sym"]: pb["side"] for pb in mc_pbs}
+    market_scripts = _parse_market_scripts(raw) if manual is None else {}
+    attack_puts = _parse_attack_puts(raw, mc_side) if manual is None else []
     if mc_pbs:
         pins = [p for p in pins if mc_side.get(p["sym"]) != "做空"]
         if watch_data is None:
@@ -493,7 +558,8 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
         return Card(day, panic, rules, pins, underlyings,
                     panic.get("premarket") or {}, session.get("main_window", ["09:30", "10:30"]),
                     min(session.get("flat_by", default_flat), default_flat), missing,
-                    odte_qqq_close=odte_qqq_close, watch_invalid=watch_invalid)
+                    odte_qqq_close=odte_qqq_close, watch_invalid=watch_invalid,
+                    market_scripts=market_scripts, attack_puts=attack_puts)
 
     w_panic = watch_data.get("panic_put") if isinstance(watch_data.get("panic_put"), dict) else {}
     w_catch = watch_data.get("pin_catch") if isinstance(watch_data.get("pin_catch"), dict) else {}
@@ -507,8 +573,9 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
         panic = {**panic, "premarket": w_panic["premarket"]}
 
     odte_pin_syms = {p["sym"] for p in pins}
-    odte_all_syms = odte_pin_syms | set(underlyings)
-    k1m_syms = {"QQQ"} | odte_pin_syms
+    odte_attack_put_syms = {p["sym"] for p in attack_puts}
+    odte_all_syms = odte_pin_syms | odte_attack_put_syms | set(underlyings)
+    k1m_syms = {"QQQ"} | odte_pin_syms | odte_attack_put_syms
     w_pin_by_sym = {}
     for p in (w_catch.get("names") or []):
         if isinstance(p, dict) and p.get("sym") and p.get("side", "Call") == "Call":
@@ -626,6 +693,8 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
         v2_active=True,
         odte_qqq_close=odte_qqq_close,
         watch_invalid=False,
+        market_scripts=market_scripts,
+        attack_puts=attack_puts,
     )
 
 
@@ -633,7 +702,7 @@ def daily_context(card: Card) -> dict[str, list[dict]]:
     """只读 Prices 日线缓存；提醒器永不消耗历史 K 线额度，也不读取当天日线。"""
     prices = Prices(use_futu=False)
     daily = {}
-    syms = {"QQQ", "VIXY", *(p["sym"] for p in card.pins)}
+    syms = {"QQQ", "VIXY", *(p["sym"] for p in card.pins), *(p["sym"] for p in card.attack_puts)}
     if card.v2_playbooks:
         syms.update(pb["sym"] for pb in card.v2_playbooks)
     try:
@@ -702,13 +771,15 @@ def refresh_card(engine: "Engine", day: date, at: datetime, mtime: float) -> boo
     new_odte_pins = {p["sym"] for p in new.pins if p["sym"] not in new.v2_only_pins}
     old_odte_u = set(old.underlyings) - old.v2_only_underlyings
     new_odte_u = set(new.underlyings) - new.v2_only_underlyings
-    old_all_subs = set(old.v2_k1m_syms) if old.v2_active else ({"QQQ"} | {p["sym"] for p in old.pins})
-    new_all_subs = set(new.v2_k1m_syms) if new.v2_active else ({"QQQ"} | {p["sym"] for p in new.pins})
+    old_all_subs = set(old.v2_k1m_syms) if old.v2_active else ({"QQQ"} | {p["sym"] for p in old.pins} | {p["sym"] for p in old.attack_puts})
+    new_all_subs = set(new.v2_k1m_syms) if new.v2_active else ({"QQQ"} | {p["sym"] for p in new.pins} | {p["sym"] for p in new.attack_puts})
     old_v2_pbs = {(pb["sym"], pb["playbook"]) for pb in old.v2_playbooks}
     new_v2_pbs = {(pb["sym"], pb["playbook"]) for pb in new.v2_playbooks}
+    old_puts = {p["sym"] for p in old.attack_puts}
+    new_puts = {p["sym"] for p in new.attack_puts}
 
     engine.card = new
-    odte_changed = (old_odte_pins != new_odte_pins) or (old_odte_u != new_odte_u)
+    odte_changed = (old_odte_pins != new_odte_pins) or (old_odte_u != new_odte_u) or (old_puts != new_puts)
     v2_changed = (
         old_all_subs != new_all_subs
         or old.v2_only_pins != new.v2_only_pins
@@ -736,6 +807,8 @@ def refresh_card(engine: "Engine", day: date, at: datetime, mtime: float) -> boo
             lines.append(f"新增盯接针：{'、'.join(added)}。")
         if old_odte_u != new_odte_u:
             lines.append(f"恐慌 Put 的标的现在是：{'、'.join(sorted(new_odte_u))}。")
+        if old_puts != new_puts:
+            lines.append(f"作战卡买 Put 标的现在是：{'、'.join(sorted(new_puts)) or '无'}。")
         engine.emit(f"reload:{int(mtime)}", at, lines)
     if v2_changed:
         log(f"v2 盯盘单重读：订阅 {sorted(old_all_subs)} → {sorted(new_all_subs)}")
@@ -960,7 +1033,7 @@ class Engine:
              prior_closes: dict[str, list[float]] | None = None) -> None:
         hm = at.strftime("%H:%M")
         for key, item in list(self.state["pending"].items()):
-            if (key.startswith("pin:") or key.startswith("pb:")) and not "09:30" <= hm <= self.card.flat_by:
+            if (key.startswith("pin:") or key.startswith("pb:") or key.startswith("grp:pb:") or key.startswith("atk_put:")) and not "09:30" <= hm <= self.card.flat_by:
                 self.state["pending"].pop(key)
                 continue
             if key in {"panic_weak", "panic_strong", "v2:panic_weak", "v2:panic_strong"}:
@@ -997,12 +1070,173 @@ class Engine:
                 self.emit("v2:vix_inverted", at, [f"「投研闭环·试跑 · 剧本⑦」 {inv_lines[0]}", *inv_lines[1:]], private=True)
         if "09:45" <= hm <= "15:00" and self.card.underlyings:
             self.panic(at, quotes)
+        if "09:30" <= hm <= "16:00" and self.card.market_scripts:
+            self.check_market_scripts(at, bars)
         if "09:30" <= hm <= self.card.flat_by:
+            if self.card.attack_puts:
+                self.check_attack_puts(at, bars, prior_closes)
             for pin in self.card.pins:
                 self.pin(at, pin, bars, (prior_closes or {}).get(pin["sym"]))
             if self.card.v2_playbooks:
                 self.run_playbooks(at, quotes, bars, prior_closes)
         self.save()
+
+    def check_market_scripts(self, at: datetime, bars: dict[str, list[dict]]) -> None:
+        """作战卡大盘开关 A / B（萬里 12-16）：QQQ 只当开关不开指数仓，每条开关每天最多发群 1 次。
+
+        站上 / 跌破：在截止时间前连续 2 根 1 分钟收盘越过价位才发（过滤开盘单根毛刺）。
+        守住 / 压住：走到截止时刻且全程未越过才发 1 次。
+        """
+        qqq_bars = _rth_bars(bars.get("QQQ") or [])
+        if not qqq_bars:
+            return
+        sc_state = self.state.setdefault("scripts", {})
+        last_hm = str(qqq_bars[-1]["time_key"])[11:16]
+        for key, spec in sorted(self.card.market_scripts.items()):
+            dedup_key = f"script:{key}"
+            if dedup_key in self.state["sent"] or dedup_key in self.state["pending"]:
+                continue
+            level, how, by, side, name = spec["level"], spec["dir"], spec["by"], spec["side"], spec["name"]
+            win = [b for b in qqq_bars if str(b["time_key"])[11:16] <= by]
+            if not win:
+                continue
+            hit_hm, hit_close, why = None, None, ""
+            if how in ("站上", "跌破"):
+                streak = 0
+                prev_hm = ""
+                for b in win:
+                    c = float(b["close"])
+                    bhm = str(b["time_key"])[11:16]
+                    ok = (c >= level) if how == "站上" else (c < level)
+                    if ok:
+                        streak += 1
+                        if streak == 1:
+                            prev_hm = bhm
+                        if streak >= 2:
+                            hit_hm, hit_close = bhm, c
+                            why = (f"{prev_hm}–{bhm} 连续两根 1 分钟收盘{how} {level:.2f}（最新 {c:.2f}"
+                                   + (f"，{name}）。" if name else "）。"))
+                            break
+                    else:
+                        streak = 0
+            elif how in ("守住", "压住") and last_hm >= by:
+                ok = all((float(b["close"]) >= level) if how == "守住" else (float(b["close"]) <= level) for b in win)
+                if ok:
+                    hit_hm, hit_close = by, float(win[-1]["close"])
+                    why = (f"截至 {by} 所有 1 分钟收盘都{how} {level:.2f}（{by} 收 {hit_close:.2f}"
+                           + (f"，{name}）。" if name else "）。"))
+            if hit_hm is None:
+                continue
+            sc_state[key] = {"hit_at": hit_hm, "side": side, "close": hit_close}
+            bias_txt = "偏空" if side == "Put" else ("偏多" if side == "Call" else "切换")
+            if side == "Put":
+                act = "怎么做：QQQ 只当开关、不开指数仓；作战卡上的买 Put 标的满足进场条件可接，在等的买 Call 暂停。"
+            elif side == "Call":
+                act = "怎么做：QQQ 只当开关、不开指数仓；作战卡上的买 Call 标的满足进场条件可接，买 Put 不接。"
+            else:
+                act = "怎么做：QQQ 只当大盘开关、不开指数仓，按作战卡对应方向执行个股。"
+            lines = [f"「作战卡 · 大盘开关 {spec['key']}」 QQQ {how} {level:.2f}（{bias_txt}开关触发）", act, f"为什么：{why}"]
+            self.emit(dedup_key, at, lines, private=False)
+
+    def check_attack_puts(self, at: datetime, bars: dict[str, list[dict]],
+                          prior_closes: dict[str, list[float]] | None = None) -> None:
+        """作战卡「可下」个股买 Put（萬里 12-16）：只发群明确信号，不发「等确认」。
+
+        进场条件：09:35 后、已出现上方破位或低开反抽靠近 VWAP/MA20 受阻，随后 1 分钟收盘同时低于
+        entry_level、VWAP 与 1 分钟 MA20，创近 15 分钟收盘新低且放量（≥ 近 10 根中位量 1.2 倍）。
+        若大盘偏多开关（Call）已触发则暂停不发；进场后若 1 分钟收盘站回认错线 wrong_level 补发 1 条止损。
+        """
+        qqq_bars = bars.get("QQQ") or []
+        sc_state = self.state.get("scripts") or {}
+        call_switch_hit = any(isinstance(v, dict) and v.get("side") == "Call" for v in sc_state.values())
+        cutoff = min(self.card.flat_by, "15:00")
+        period = int(self.card.rules.get("ma", 20))
+        ap_root = self.state.setdefault("attack_puts", {})
+
+        for spec in self.card.attack_puts:
+            sym = spec["sym"]
+            sym_bars = _rth_bars(bars.get(sym) or [])
+            if not sym_bars:
+                continue
+            st = ap_root.setdefault(sym, {})
+            last_tk = sym_bars[-1]["time_key"]
+            if st.get("last_bar", "") >= last_tk:
+                continue
+            st["last_bar"] = last_tk
+
+            entry_lvl = float(spec["entry_level"])
+            wrong_lvl = number(spec.get("wrong_level"))
+            conf_key = f"atk_put:{sym}:confirmed"
+            stop_key = f"atk_put:{sym}:stopped"
+
+            if conf_key in self.state["sent"] or conf_key in self.state["pending"]:
+                if wrong_lvl is not None and stop_key not in self.state["sent"] and stop_key not in self.state["pending"]:
+                    conf_bar = str(st.get("confirmed_bar") or "")
+                    for b in sym_bars:
+                        if b["time_key"] <= conf_bar:
+                            continue
+                        c = float(b["close"])
+                        if c >= wrong_lvl:
+                            hm = str(b["time_key"])[11:16]
+                            epx = number(st.get("entry_px"))
+                            orig = f"（原进场提醒约 {epx:.2f}）" if epx is not None else ""
+                            lines = [
+                                f"「作战卡 · 买 Put 认错」 {sym} 站回 {wrong_lvl:.2f}：止损离场",
+                                f"怎么做：1 分钟收盘站回盘前认错线 {wrong_lvl:.2f}，按纪律止损不重进。",
+                                f"为什么：{hm} 收在 {c:.2f} ≥ {wrong_lvl:.2f}{orig}。",
+                            ]
+                            self.emit(stop_key, at, lines, private=False)
+                            break
+                continue
+
+            if call_switch_hit:
+                continue
+
+            vw = _running_vwap(sym_bars)
+            seed = list((prior_closes or {}).get(sym) or [])[-period:]
+            ring = list(seed)
+            seen_retest = False
+            for i, b in enumerate(sym_bars):
+                h, c = float(b["high"]), float(b["close"])
+                v = float(b.get("volume") or 0)
+                ring.append(c)
+                win_ma = ring[-period:]
+                ma = sum(win_ma) / len(win_ma)
+                hm = str(b["time_key"])[11:16]
+                if h >= entry_lvl or (i >= 1 and h >= min(vw[i], ma) * 0.998):
+                    seen_retest = True
+                if hm < "09:35" or hm >= cutoff or i < 2 or not seen_retest:
+                    continue
+                if not (c < entry_lvl and c < vw[i] and c < ma):
+                    continue
+                prev_low = min(float(x["low"]) for x in sym_bars[max(0, i - 15):i])
+                if c >= prev_low:
+                    continue
+                prev_vols = [float(x.get("volume") or 0) for x in sym_bars[max(1, i - 10):i] if float(x.get("volume") or 0) > 0]
+                vol_ratio = None
+                if prev_vols:
+                    med = statistics.median(prev_vols)
+                    if med > 0 and v < 1.2 * med:
+                        continue
+                    vol_ratio = (v / med) if med > 0 else None
+
+                st["confirmed_bar"] = b["time_key"]
+                st["entry_px"] = c
+                sig_tag = f"{sym}:做空"
+                gs = self.state.setdefault("group_signaled", [])
+                if sig_tag not in gs:
+                    gs.append(sig_tag)
+                exp_txt = f"{spec['expiry'][5:]} 到期" if len(spec.get("expiry") or "") >= 10 else "近期"
+                wrong_txt = f"认错线 {wrong_lvl:.2f}（1 分钟收盘站回止损不重进）；" if wrong_lvl is not None else ""
+                vol_txt = f"放量（{vol_ratio:.1f} 倍均量）" if vol_ratio is not None else "破位"
+                lines = [
+                    f"「作战卡 · 买 Put」 {sym} 可以做（做空）",
+                    f"怎么做：进场价约 {c:.2f}；{wrong_txt}买 {exp_txt}平值 Put，固定小门票，{self.card.flat_by} 前了结。",
+                    f"为什么：{hm} {vol_txt}跌破 {entry_lvl:.2f} 且反抽受阻，收在均价线 {vw[i]:.2f} 与 1 分钟 MA20 {ma:.2f} 下方并创近 15 分钟新低。",
+                    _market_note(qqq_bars, short=True),
+                ]
+                self.emit(conf_key, at, lines, private=False)
+                break
 
     def run_playbooks(self, at: datetime, quotes: dict[str, dict], bars: dict[str, list[dict]],
                       prior_closes: dict[str, list[float]] | None = None) -> None:
@@ -1091,6 +1325,21 @@ class Engine:
             if cg_line:
                 lines.append(cg_line)
             self.emit(trans_key, at, lines, private=True)
+            # 明确信号同步发群（萬里 12-16）：只发「主要矛盾选票」且未超跨式门、非仅观察的「可以做」，
+            # 以及已发进群后的触及止损「剧本破了」；绝不发「等确认」或未进场的过窗失效，避免刷屏。
+            if pb.get("source") == "主要矛盾" and not is_s6_pending and cost_gate.get("是否过门") != "超门":
+                pb_tag = f"{sym}:{pb_code}"
+                sig_tag = f"{sym}:{side}"
+                gs = self.state.setdefault("group_signaled", [])
+                ge = self.state.setdefault("group_pb_entered", [])
+                if res_state == "可以做":
+                    if sig_tag not in gs:
+                        if self.emit(f"grp:{trans_key}", at, lines, private=False):
+                            gs.append(sig_tag)
+                            if pb_tag not in ge:
+                                ge.append(pb_tag)
+                elif res_state == "剧本破了" and pb_tag in ge:
+                    self.emit(f"grp:{trans_key}", at, lines, private=False)
             self._record_trigger(
                 trans_key,
                 at=at,
@@ -1653,7 +1902,7 @@ def replay(card: Card, daily: dict[str, list[dict]], pool: list[str],
            minutes_dir: Path | None = None) -> None:
     mdir = minutes_dir or MINUTES
     v2_mode = bool(minutes_dir is not None or card.v2_active)
-    watch_syms = {"QQQ", *pool, *(p["sym"] for p in card.pins)}
+    watch_syms = {"QQQ", *pool, *(p["sym"] for p in card.pins), *(p["sym"] for p in card.attack_puts)}
     if card.v2_active:
         watch_syms.update(pb["sym"] for pb in card.v2_playbooks)
         watch_syms.update(card.underlyings)
@@ -1970,7 +2219,8 @@ def live(card: Card, pool: list[str], dry: bool, once: bool) -> None:
                     log(f"开盘留底没成（{type(exc).__name__}），收盘对账会用盘上那版卡")
             try:
                 if feed is None:
-                    feed = LiveFeed(card.pins, pool, extra_subs=card.v2_k1m_syms) if card.v2_active else LiveFeed(card.pins, pool)
+                    extra_subs = card.v2_k1m_syms if card.v2_active else [p["sym"] for p in card.attack_puts]
+                    feed = LiveFeed(card.pins, pool, extra_subs=extra_subs) if extra_subs else LiveFeed(card.pins, pool)
                 quotes, bars, prior_closes = feed.poll(now)
                 if not recon_done["grab"] and hm >= g_hm:
                     recon_done["grab"] = True
