@@ -711,6 +711,14 @@ def summarize(rec: dict) -> list[str]:
     return [line1, line2, line3]
 
 
+def group_summary(rec: dict) -> list[str]:
+    """发群版收盘对账（萬里 2026-12-16 定）：只发卡面结果、三验与大盘，严禁包含个人成交（「你：…」）。"""
+    lines = [line for line in (rec.get("summary") or []) if not str(line).startswith("你：")]
+    if rec.get("market_text"):
+        lines.append(rec["market_text"])
+    return lines
+
+
 def run(day: date, allow_history: bool = False, judge: bool = True, review: str | None = None) -> dict | None:
     """对账主流程。没有卡写上游缺文件返回 None。"""
     OUT.mkdir(parents=True, exist_ok=True)

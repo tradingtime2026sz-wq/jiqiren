@@ -163,6 +163,20 @@ def _notify(title: str, text: str, attach: str | None = None) -> None:
         _log("Telegram 私聊通知没发出去")
 
 
+def _notify_group(title: str, text: str, source: str = "tiger-review-recon-group") -> None:
+    """只发群/频道（chat_id 里的负数或 @ 行），严禁含任何个人成交或盈亏。"""
+    import subprocess
+    import sys
+    sender = Path(__file__).resolve().parent.parent / "scripts" / "tg_send.py"
+    if not sender.exists() or not (Path.home() / ".config/telegram/bot_token").exists():
+        return
+    cmd = [sys.executable, str(sender), "--groups-only", "--templated", "--source", source,
+           "--text", f"{title}\n{text}"]
+    r = subprocess.run(cmd, check=False, capture_output=True, timeout=120)
+    if r.returncode != 0:
+        _log("Telegram 群通知没发出去")
+
+
 def _log(msg: str) -> None:
     from .config import DATA_DIR
     d = DATA_DIR / "logs"
@@ -223,7 +237,7 @@ def cmd_auto(args) -> None:
 
 
 def _recon(day: date, notify: bool, allow_history: bool = False, review: str | None = None, force: bool = False) -> None:
-    """收盘对账：卡准不准、成交对不对得上卡、收盘三验。三行结论发 WQ 私聊（同一天只发一次）；任何失败只记日志。"""
+    """收盘对账：私聊发完整三行（含个人成交对照）；群里同步发去个人版（只发卡面结果/三验/大盘，不发个人做没做）。"""
     try:
         from . import recon
         rec = recon.run(day, allow_history=allow_history, review=review)
@@ -233,6 +247,9 @@ def _recon(day: date, notify: bool, allow_history: bool = False, review: str | N
         _log(f"收盘对账 {day:%m/%d} 完成")
         if notify and (force or recon.first_notice(day)):
             _notify(f"收盘对账 {day:%m/%d}", "\n".join(rec["summary"]))
+            group_lines = recon.group_summary(rec)
+            if group_lines:
+                _notify_group(f"收盘对账 {day:%m/%d}", "\n".join(group_lines))
     except Exception as e:  # noqa: BLE001
         _log(f"收盘对账没跑成 {type(e).__name__}: {e}")
 

@@ -61,6 +61,24 @@ class ReconTest(unittest.TestCase):
         self.assertEqual(recon.option_rule_mult(rows, "10:10", "15:30", 0.02), round(20 * 0.99 / (10 * 1.01), 2))
         self.assertIsNone(recon.option_rule_mult(rows, "10:11", "15:30", 0.02))   # 进场那一分钟没有价就不估
 
+    def test_group_summary_strips_personal_trades_and_keeps_results(self):
+        rec = {
+            "summary": [
+                "卡：NVDA Put：开盘买拿到 15:30 是 1.5 倍，最高 1.7 倍",
+                "你：开了 2 笔——卡内 1（赚1）、卡外 1（亏1）",
+                "三验：2/3 成立；每日复盘给昨天收盘的灯：绿",
+            ],
+            "market_text": "大盘：盘前偏多，开盘到收盘 -1.7%，方向不对",
+        }
+        lines = recon.group_summary(rec)
+        joined = "\n".join(lines)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[0].startswith("卡："))
+        self.assertTrue(lines[1].startswith("三验："))
+        self.assertTrue(lines[2].startswith("大盘："))
+        for forbidden in ("你：", "开了", "没开新仓", "赚", "亏", "持仓中"):
+            self.assertNotIn(forbidden, joined)
+
 
 if __name__ == "__main__":
     unittest.main()
