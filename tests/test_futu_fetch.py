@@ -1,11 +1,13 @@
 """富途取数：代码解析、时间换算、挑账户、成交 → 老虎格式订单 → Fill。不连 OpenD。"""
+import socket
 from datetime import date, datetime
 
 import pytest
 
 from tiger_review import fetch
 from tiger_review.config import ET
-from tiger_review.futu_fetch import mark_pre_window_closes, parse_code, pick_account, to_ms, to_orders
+from tiger_review.futu_fetch import (FutuFetcher, mark_pre_window_closes, opend_up, parse_code,
+                                     pick_account, to_ms, to_orders)
 from tiger_review.ledger import orders_to_fills
 
 
@@ -146,3 +148,14 @@ def test_ledger_file_keeps_brokers_apart(monkeypatch):
     assert fetch.ledger_file("orders") == "orders_futu.json"
     monkeypatch.setattr(fetch, "BROKER", "tiger")
     assert fetch.ledger_file("orders") == "orders.json" and fetch.ledger_file("positions") == "positions.json"
+
+
+def test_fetcher_fails_fast_when_opend_is_down():
+    """OpenD 没开时马上报错，不建连接（建了会一直重试，卡住 16:20 的复盘和对账）。"""
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    assert opend_up("127.0.0.1", port, wait=1.0) is False
+    with pytest.raises(RuntimeError, match="OpenD"):
+        FutuFetcher(port=port)

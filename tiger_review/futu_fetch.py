@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import socket
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -144,12 +145,23 @@ def mark_pre_window_closes(orders: list[dict], positions: list[dict], today: dat
                 left -= abs(q)
 
 
+def opend_up(host: str = "127.0.0.1", port: int = 11111, wait: float = 3.0) -> bool:
+    """本机 OpenD 的端口通不通。不通就别建连接：富途的连接对象会一直重试，把整个进程卡住。"""
+    try:
+        with socket.create_connection((host, port), timeout=wait):
+            return True
+    except OSError:
+        return False
+
+
 class FutuFetcher:
     """封装富途真实账户的只读查询。连本机 OpenD（默认 127.0.0.1:11111）。"""
 
     token_refreshed = False   # 和 TigerFetcher 对齐：富途没有要续期的 token
 
     def __init__(self, host: str = "127.0.0.1", port: int = 11111, acc_tail: str | None = None) -> None:
+        if not opend_up(host, port):
+            raise RuntimeError(f"富途 OpenD 没开或连不上（{host}:{port}），账户订单取不到")
         from futu import OpenSecTradeContext, TrdMarket
 
         self._ctx = OpenSecTradeContext(filter_trdmarket=TrdMarket.US, host=host, port=port)
