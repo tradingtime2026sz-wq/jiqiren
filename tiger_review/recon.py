@@ -9,7 +9,8 @@
 
 三样产物（~/Codes/reports/收盘对账/）：
   <D>.json / <D>.md   当天对账（.md 第 1 行是结论）
-  对账账本.csv          每个进攻候选一行：卡面结果、按卡上进法的结果、方向对没对、复盘红绿灯
+  对账账本.csv          每个进攻候选一行：卡面结果、按卡上进法的结果、机器人当天喊没喊买和喊了之后的结果、
+                        方向对没对、复盘红绿灯
   成交对卡.csv          每笔成交一行：卡内 / 反向 / 卡上不进攻 / 卡外（只记输赢和百分比，不记金额）
   大盘账本.csv          每天一行（river 11-19）：盘前方向从开盘算对没对、两个剧本哪个先触发、触发后 QQQ 走了多少、
                         期权定的振幅和出卡后实际走的差多少。方向那一栏历史上一半一半，看的是剧本那两栏。
@@ -19,6 +20,10 @@
     回答「卡选的票和方向对不对」，不含进场手法。
   · 按卡上进法 = 把当天一分钟线喂给盘中提醒同一个 Engine，它喊「可以接」才算进，跌破它当时报的
     止损位就走，否则拿到了结时刻。回答「照卡做是赚是亏」。只有接针 Call 有机器进法；Put 只算卡面结果。
+  · 喊没喊买（萬里 12-28「就是他让买的你才买」「只保留那个喊了买的」）= 盘中提醒当天真发出去的买入提醒：
+    接针「可以接」、作战卡买 Put「可以做」、选票和课题剧本「可以做」（同一只票、同一个方向）。喊了才算一笔，
+    照它喊的时刻进、碰到它报的止损就走，否则拿到了结时刻。第一行只给喊了买的写结果，没喊的写「没喊买」；
+    卡面结果（假设开盘就买）只留在账本里当数据，不再写进发出去的那一行。
   · 期权价用一分钟收盘价，进出各让半个盘前价差。到期合约取不到价时这一格留空，不估。
 """
 from __future__ import annotations
@@ -44,7 +49,12 @@ FROZEN_FILES = ("odte.json", "odte_judge.json", "odte_review.json", "battle.json
 MIN_HISTORY_QUOTA = 40      # 富途历史 K 线额度（30 天 300 只）剩得比这少，就不为期权合约花额度
 JUDGE_MODEL = os.environ.get("RECON_JUDGE_MODEL", "claude-haiku-5-5")
 LEDGER_COLS = ["date", "sym", "side", "contract", "card_ask", "open_px", "best_mult", "hold_mult", "rule_result",
-               "rule_entry", "rule_exit", "rule_mult", "under_move", "dir_right", "gate0", "bias", "frozen", "revised"]
+               "rule_entry", "rule_exit", "rule_mult", "under_move", "dir_right", "gate0", "bias", "frozen", "revised",
+               "call_at", "call_src", "call_exit", "call_how", "call_mult", "no_call"]
+# 盘中提醒的触发记录（带时间和止损）；盘中提醒那头用同一个环境变量，收盘这头没设就用本机默认位置
+V2_ROOT = Path(os.environ.get("TOPIC_LOOP_V2_ROOT") or Path.home() / "Codes" / "research" / "topic-loop-mvp" / "v2")
+BUY_KINDS = ("可以做", "可以接")
+CALL_SRC = {"作战卡": "接针", "主要矛盾": "选票", "v2": "课题"}
 TRADE_COLS = ["date", "cid", "sym", "side", "label", "result", "ret"]
 # 大盘单独一本账（river 11-19）：盘前方向从开盘算对没对、两个剧本哪个先触发、照剧本做 QQQ 走了多少、期权定的振幅和实际差多少
 MARKET_COLS = ["date", "bias", "gap", "open_to_close", "dir_right", "script_hit", "hit_at", "script_side", "after_move",
@@ -466,6 +476,98 @@ def option_rule_mult(rows: list[dict], entry_hm: str, exit_hm: str, spread_pct) 
     return round(sell / buy, 2) if buy > 0 else None
 
 
+def live_calls(day: date, wrong_levels: dict | None = None) -> dict:
+    """盘中提醒当天真发出去的买入提醒（萬里 12-28：他让买的才算买）。
+
+    两处记录：data/raw/alerts_state_<D>.json 的 sent（发过哪些，不带时间）、v2 的 triggers_live.jsonl（带时间和止损）。
+    返回 have_state（当天有没有留下已发清单）、pins（喊过「可以接」的票）、calls（{(票, 做多/做空): 时刻、止损、来源}）、
+    waiting（只到「等确认」的）、halted（{(票, 方向): 验证节点开关停新进场的时刻}）。
+    """
+    state = _load(DATA_DIR / "raw" / f"alerts_state_{day}.json")
+    have_state = isinstance(state, dict) and isinstance(state.get("sent"), list)
+    sent = [k for k in state["sent"] if isinstance(k, str)] if have_state else []
+    pins = {k.split(":")[1] for k in sent if k.startswith(("lvl:", "pin:")) and k.endswith(":confirmed")}
+    calls: dict[tuple[str, str], dict] = {}
+    waiting: set[tuple[str, str]] = set()
+    halted: dict[tuple[str, str], str] = {}
+
+    def add(key: tuple[str, str], call: dict) -> None:
+        old = calls.get(key)
+        if old is None or (call["at"] and (not old["at"] or call["at"] < old["at"])):
+            calls[key] = call
+
+    for k in sent:   # 作战卡买 Put「可以做」：只记在已发清单里，时刻取它确认的那根一分钟线
+        if k.startswith("atk_put:") and k.endswith(":confirmed"):
+            sym = k.split(":")[1]
+            bar = str(((state.get("attack_puts") or {}).get(sym) or {}).get("confirmed_bar") or "")
+            try:
+                hm = (datetime.fromisoformat(bar) + timedelta(minutes=1)).strftime("%H:%M")
+            except ValueError:
+                hm = None
+            add((sym, "做空"), {"at": hm, "stop": (wrong_levels or {}).get(sym), "stop_on": "close", "src": "买 Put"})
+    path = V2_ROOT / "data" / str(day) / "triggers_live.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        sym, side, kind, hm = r.get("sym"), r.get("side"), r.get("kind"), str(r.get("at") or "")[11:16]
+        if side not in ("做多", "做空") or not hm:
+            continue
+        if kind in BUY_KINDS and sym:
+            stop = r.get("stop")
+            add((sym, side), {"at": hm, "stop": float(stop) if isinstance(stop, (int, float)) else None, "stop_on": "touch",
+                              "src": CALL_SRC.get(r.get("source"), r.get("source") or "提醒")})
+        elif kind == "等确认" and sym:
+            waiting.add((sym, side))
+        elif kind == "验证节点":
+            for s in (r.get("card_ref") or {}).get("halted") or []:
+                halted.setdefault((s, side), hm)
+    return {"have_state": have_state, "pins": pins, "calls": calls, "waiting": waiting, "halted": halted}
+
+
+def call_outcome(rows: list[dict], entry_hm: str, stop, long: bool, flat_by: str, stop_on: str = "touch") -> dict:
+    """喊了买之后怎么走的：碰到它报的止损就走，否则拿到了结时刻。stop_on=close 是「一分钟收盘站回认错线」那种止损。"""
+    after = [r for r in rows if entry_hm <= r["time_key"][11:16] <= flat_by]
+
+    def hit(r: dict) -> bool:
+        if stop is None:
+            return False
+        if stop_on == "close":
+            return float(r["close"]) <= stop if long else float(r["close"]) >= stop
+        return float(r["low"]) < stop if long else float(r["high"]) > stop
+
+    stopped = next((r for r in after if hit(r)), None)
+    last = stopped or (after[-1] if after and _minutes(flat_by) - _minutes(after[-1]["time_key"][11:16]) <= 5 else None)
+    return {"how": "止损走" if stopped else "拿到了结", "exit": last["time_key"][11:16] if last else None}
+
+
+def judge_call(sym: str, long: bool, rule: dict | None, live: dict, urows: list[dict], flat_by: str) -> tuple[dict | None, str]:
+    """这只候选机器人当天喊没喊买：喊了返回（时刻、来源、怎么走的），没喊返回原因。"""
+    key = (sym, "做多" if long else "做空")
+    confirmed = bool(rule and rule.get("confirmed"))
+    if confirmed and (not live["have_state"] or sym in live["pins"]):   # 接针：回放和当天已发清单对得上，沿用回放的进出
+        return {"at": rule["confirmed"], "src": "接针", "how": str(rule.get("result") or "").removeprefix("进了、"),
+                "exit": rule.get("exit"), "stop": rule.get("stop")}, ""
+    if key in live["calls"]:
+        c = live["calls"][key]
+        out = call_outcome(urows, c["at"], c.get("stop"), long, flat_by, c.get("stop_on") or "touch") if c["at"] else {"how": None, "exit": None}
+        return {"at": c["at"], "src": c["src"], "stop": c.get("stop"), **out}, ""
+    if long and sym in live["pins"]:   # 当天发过「可以接」，回放没对上时刻
+        return {"at": None, "src": "接针", "how": None, "exit": None, "stop": None}, ""
+    if confirmed:
+        return None, f"回放 {rule['confirmed']} 该喊，盘中提醒没发出"
+    if rule and rule.get("result"):
+        return None, rule["result"]
+    wait = "只到「等确认」" if key in live["waiting"] else ""
+    if key in live["halted"]:
+        return None, (wait + "，" if wait else "") + f"{live['halted'][key]} 开关停了新进场"
+    return None, wait
+
+
 def gate0(day: date) -> dict:
     """每日复盘对「上一个收盘」判的红黄绿灯，取首个含 Gate 0 的段落。对不上日期就写未知。"""
     try:
@@ -678,16 +780,18 @@ def _x(v) -> str:
 
 
 def summarize(rec: dict) -> list[str]:
-    """三行人话：卡 / 我 / 三验与灯。"""
+    """三行人话：卡（机器人喊了买的那几笔）/ 我 / 三验与灯。"""
     cards = []
-    for a in rec["attacks"]:
-        f, rule = a.get("face") or {}, a.get("rule") or {}
-        name = f"{a['sym']} {a['side']}"
-        s = f"{name}：开盘买拿到 {rec['flat_by']} 是 {_x(f.get('hold_mult'))}，最高 {_x(f.get('best_mult'))}" if f else \
-            f"{name}：期权价没取到，标的开盘到收盘 {a['under_move']:+.1%}" if a.get("under_move") is not None else f"{name}：没取到行情"
-        if rule:
-            s += f"；按卡上进法「{rule['result']}」" + (f"（{rule['confirmed']} 进，{_x(a.get('rule_mult'))}）" if rule.get("confirmed") else "")
-        cards.append(s)
+    for a in rec["attacks"]:   # 萬里 12-28：只给机器人喊了买的写结果，没喊的写「没喊买」；不再写「开盘买是几倍」
+        name = f"{a['sym']} {'做多' if a['side'] == 'Call' else '做空'}"
+        c = a.get("call")
+        if c and c.get("at"):
+            tail = f"{c['exit']} 止损走" if c.get("how") == "止损走" and c.get("exit") else f"拿到 {rec['flat_by']}"
+            cards.append(f"{name}：{c['at']} 喊了买，{tail}，{_x(a.get('call_mult'))}")
+        elif c:
+            cards.append(f"{name}：喊了买，进场时刻没对上")
+        else:
+            cards.append(f"{name}：没喊买" + (f"（{a['no_call']}）" if a.get("no_call") else ""))
     line1 = "卡：" + ("；".join(cards) if cards else "今天没有进攻候选")
     t = rec["trades"]
     if not t["synced"]:
@@ -740,6 +844,12 @@ def run(day: date, allow_history: bool = False, judge: bool = True, review: str 
         notes.append("按卡上进法这一栏没算成")
         replay = {"flat_by": default_flat_by(day), "pins": {}, "events": []}
     flat_by = replay["flat_by"]
+    try:
+        live = live_calls(day, {a.get("sym"): a.get("wrong_level") for a in odte.get("attack") or [] if isinstance(a, dict)})
+    except Exception as exc:  # noqa: BLE001 - 核不了当天喊没喊买时退回只看回放
+        log(f"{day} 当天喊没喊买没核成：{type(exc).__name__}: {exc}")
+        notes.append("机器人当天喊没喊买没核成，这一行按回放写")
+        live = {"have_state": False, "pins": set(), "calls": {}, "waiting": set(), "halted": {}}
     g0 = gate0(day)
     out_att = []
     for a in att:
@@ -759,6 +869,10 @@ def run(day: date, allow_history: bool = False, judge: bool = True, review: str 
             if rule.get("confirmed") and orows:
                 item["rule_mult"] = option_rule_mult(orows, rule["confirmed"], rule.get("exit") or flat_by,
                                                      leg.get("spread_pct"))
+        call, why = judge_call(a["sym"], a["side"] == "Call", rule, live, urows, flat_by)
+        item["call"], item["no_call"] = call, (why or None) if call is None else None
+        if call and call.get("at") and orows:
+            item["call_mult"] = option_rule_mult(orows, call["at"], call.get("exit") or flat_by, leg.get("spread_pct"))
         out_att.append(item)
     card_syms = {r.get("sym") for r in odte.get("rows") or [] if isinstance(r, dict)} | set(odte.get("universe") or [])
     tr = trades(day, att, {s for s in card_syms if isinstance(s, str)}, review)
@@ -810,7 +924,10 @@ def run(day: date, allow_history: bool = False, judge: bool = True, review: str 
         "hold_mult": (a.get("face") or {}).get("hold_mult"), "rule_result": (a.get("rule") or {}).get("result"),
         "rule_entry": (a.get("rule") or {}).get("confirmed"), "rule_exit": (a.get("rule") or {}).get("exit"),
         "rule_mult": a.get("rule_mult"), "under_move": a.get("under_move"), "dir_right": a.get("dir_right"),
-        "gate0": g0["color"], "bias": rec["bias"], "frozen": frozen, "revised": revised} for a in out_att])
+        "gate0": g0["color"], "bias": rec["bias"], "frozen": frozen, "revised": revised,
+        "call_at": (a.get("call") or {}).get("at"), "call_src": (a.get("call") or {}).get("src"),
+        "call_exit": (a.get("call") or {}).get("exit"), "call_how": (a.get("call") or {}).get("how"),
+        "call_mult": a.get("call_mult"), "no_call": a.get("no_call")} for a in out_att])
     if tr["synced"] or tr["rows"]:
         _upsert(OUT / "成交对卡.csv", TRADE_COLS, day, [{"date": str(day), **r} for r in tr["rows"]])
     stale = OUT / f"{day}-上游缺.md"
