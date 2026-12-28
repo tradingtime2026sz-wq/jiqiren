@@ -1,6 +1,8 @@
 """作战卡大盘开关 A/B、可下 Put 破位、以及主要矛盾选票明确信号同步发群（防刷屏）测试。"""
 import json
 import sys
+
+import pytest
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -154,7 +156,10 @@ def test_attack_put_triggers_on_volume_breakdown_blocks_on_call_switch_and_stops
     assert len(group) == 1 and "大盘开关 A" in group[0]  # Only Call switch fired; NVDA Put blocked!
 
 
-def test_main_contradiction_group_sync_no_spam_and_dedups_with_attack_put(tmp_path, monkeypatch):
+@pytest.mark.parametrize("to_group", [True, False])
+def test_main_contradiction_group_sync_no_spam_and_dedups_with_attack_put(tmp_path, monkeypatch, to_group):
+    # 萬里 12-28：盯盘单信号先不发群（开关默认关）；打开时照 12-16 的规矩发。两种都测。
+    monkeypatch.setattr(a, "WATCH_SIGNALS_TO_GROUP", to_group)
     monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
     v2_root = tmp_path / "v2"
     monkeypatch.setenv("TOPIC_LOOP_V2_ROOT", str(v2_root))
@@ -212,9 +217,14 @@ def test_main_contradiction_group_sync_no_spam_and_dedups_with_attack_put(tmp_pa
     assert not any("等确认" in m for m in group)
     assert not any("ORCL" in m for m in group)  # ORCL never entered -> pre-entry invalidation stays out of group
     crwv_group = [m for m in group if "CRWV" in m]
-    assert len(crwv_group) == 2
-    assert "CRWV 可以做（做空）" in crwv_group[0]
-    assert "CRWV 剧本破了" in crwv_group[1] and "碰到止损" in crwv_group[1]
+    if to_group:
+        assert len(crwv_group) == 2
+        assert "CRWV 可以做（做空）" in crwv_group[0]
+        assert "CRWV 剧本破了" in crwv_group[1] and "碰到止损" in crwv_group[1]
+    else:
+        assert not group                                   # 关着：群里一条盯盘单信号都没有
+        assert any("CRWV 可以做（做空）" in m for m in priv)   # 私聊照发
+        assert any("CRWV 剧本破了" in m and "碰到止损" in m for m in priv)
 
     # Now step NVDA through 09:36 where attack_put triggers at same time as mc ⑤
     group.clear()
@@ -249,3 +259,8 @@ def test_real_2026_12_15_frozen_replay_clean_signal_count():
     assert len(group) == 2
     assert group[0][0] == "10:12" and "「作战卡 · 买 Put」 NVDA 可以做（做空）" in group[0][1]
     assert group[1][0] == "10:16" and "「作战卡 · 大盘开关 B」 QQQ 跌破 631.66（偏空开关触发）" in group[1][1]
+
+
+def test_watch_signals_to_group_is_off_by_default():
+    """萬里 12-28：群里信息太多，盯盘单信号默认不发群；要发得显式设环境变量。"""
+    assert a.WATCH_SIGNALS_TO_GROUP is False

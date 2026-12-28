@@ -39,7 +39,11 @@ PIN = dict(ma=20, min_score=3, best_score=4, score=[
 VIXY_TRIGGER, VIXY_TRIGGER_MAX, VIXY_EXCLUDE = 0.020, 0.042, 0.061
 # river 2026-11-24：阶段性不做指数开仓，盘中提醒不再推送 QQQ/SPY 等指数的接多或恐慌做空开仓提示；QQQ/VIXY 仍保留作大盘天气读数。
 INDEX_NO_TRADE = frozenset({"QQQ", "SPY", "IWM", "DIA", "TQQQ", "SQQQ", "SPX", "XSP", "NDX"})
-CBOE_UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130 Safari/537.36"}
+# 萬里 2026-12-28：群里复杂的信息太多，盯盘单（主要矛盾选票的「可以做」「剧本破了」「验证节点」）先不发群，
+# 只发私聊；群里只留作战卡自己的提醒（大盘开关、买 Put、接针、恐慌）。
+# 要恢复发群：给盘中提醒设环境变量 TIGER_WATCH_SIGNALS_TO_GROUP=1。
+WATCH_SIGNALS_TO_GROUP = os.environ.get("TIGER_WATCH_SIGNALS_TO_GROUP") == "1"
+CBOE_UA ={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130 Safari/537.36"}
 
 
 def _http(url: str, timeout: int = 12) -> str:
@@ -1181,7 +1185,8 @@ class Engine:
                    "走到了早上写的「停」那一支" + (f"：{sw['note']}" if sw["note"] else "。"))
             lines = [f"「主要矛盾选票 · 验证节点」 {head}：{side_txt}的新进场停了", act, why]
             self.emit(f"mcsw:{sw['key']}", at, lines, private=True)
-            self.emit(f"grp:mcsw:{sw['key']}", at, lines, private=False)
+            if WATCH_SIGNALS_TO_GROUP:
+                self.emit(f"grp:mcsw:{sw['key']}", at, lines, private=False)
             if self.card.v2_active:
                 jsonl_sent = self.state.setdefault("jsonl_sent", [])
                 if f"mcsw:{sw['key']}" not in jsonl_sent:
@@ -1441,7 +1446,9 @@ class Engine:
             self.emit(trans_key, at, lines, private=True)
             # 明确信号同步发群（萬里 12-16）：只发「主要矛盾选票」且未超跨式门、非仅观察的「可以做」，
             # 以及已发进群后的触及止损「剧本破了」；绝不发「等确认」或未进场的过窗失效，避免刷屏。
-            if pb.get("source") == "主要矛盾" and not is_s6_pending and cost_gate.get("是否过门") != "超门":
+            # 萬里 12-28：盯盘单信号先不发群（WATCH_SIGNALS_TO_GROUP 默认关），这一段整段跳过，私聊照发。
+            if (WATCH_SIGNALS_TO_GROUP and pb.get("source") == "主要矛盾" and not is_s6_pending
+                    and cost_gate.get("是否过门") != "超门"):
                 pb_tag = f"{sym}:{pb_code}"
                 sig_tag = f"{sym}:{side}"
                 gs = self.state.setdefault("group_signaled", [])

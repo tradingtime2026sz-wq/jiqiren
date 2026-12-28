@@ -1069,13 +1069,18 @@ def test_mc_switch_halts_new_entries_keeps_entered_stop(tmp_path, monkeypatch):
     head = "「主要矛盾选票 · 验证节点」 ORCL 站稳 105.50 上方：做空的新进场停了"
     assert head in text and "（NVDA）" in text and "已经进场的 CRWV 照旧按止损报" in text
     assert "09:42–09:46 连续 5 根" in text and "市场认收入，空单全停" in text
-    assert sum(head in g for g in grp) == 1               # 群里也说一次
+    assert sum(head in g for g in grp) == 0               # 萬里 12-28：盯盘单信号先不发群，只发私聊
     assert "NVDA 等确认" not in text and "NVDA 可以做" not in text
     assert "CRWV 可以做（做空）" in text and "CRWV 剧本破了" in text   # 已进场的照旧盯到止损
     assert e.state["mc_switches"]["ORCL:站上:105.5"]["hit_at"] == "09:46"
     rows = [json.loads(x) for x in (tmp_path / "v2" / "data" / str(DAY) / "triggers_live.jsonl").read_text().splitlines()]
     sw_rows = [r for r in rows if r["rule_id"] == "MC_SWITCH"]
     assert len(sw_rows) == 1 and sw_rows[0]["card_ref"]["halted"] == ["NVDA"]
+    # 开关打开（TIGER_WATCH_SIGNALS_TO_GROUP=1）：群里也说一次
+    monkeypatch.setattr(a, "WATCH_SIGNALS_TO_GROUP", True)
+    _, _, grp_on, _ = _run_switch_day(tmp_path / "on", monkeypatch, [
+        {"sym": "ORCL", "dir": "站上", "level": 105.5, "stop_side": "做空", "note": "市场认收入，空单全停"}])
+    assert sum(head in g for g in grp_on) == 1
 
 
 def test_mc_switch_absent_or_not_reached_changes_nothing(tmp_path, monkeypatch):
