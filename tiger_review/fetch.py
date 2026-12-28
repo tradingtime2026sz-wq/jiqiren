@@ -252,8 +252,17 @@ def load_json(name: str, default: Any = None) -> Any:
 
 
 def merge_orders(existing: list[dict], new: list[dict]) -> list[dict]:
-    """增量合并：同 id 以新拉取的为准。"""
+    """增量合并：同 id 以新拉取的为准。两个例外：
+
+    - 这次费用没查到的，沿用本地已有的费用；
+    - 这次只看到成交、没看到订单的（下单日在区间之前），可能只是后半截成交，本地那份更全就留本地的。
+    """
     by_id = {str(o["id"]): o for o in existing}
     for o in new:
+        old = by_id.get(str(o["id"]))
+        if old and o.get("deals_only") and float(old.get("filled") or 0) >= float(o.get("filled") or 0):
+            continue
+        if old and o.get("fee_known") is False and old.get("commission"):
+            o = {**o, "commission": old["commission"], "fee_known": True}
         by_id[str(o["id"])] = o
     return sorted(by_id.values(), key=lambda d: d.get("trade_time") or d.get("order_time") or 0)

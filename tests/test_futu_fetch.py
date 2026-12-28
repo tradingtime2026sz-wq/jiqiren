@@ -150,6 +150,35 @@ def test_ledger_file_keeps_brokers_apart(monkeypatch):
     assert fetch.ledger_file("orders") == "orders.json" and fetch.ledger_file("positions") == "positions.json"
 
 
+def test_deals_of_an_order_placed_before_the_window_are_kept():
+    """订单表按下单日筛、成交表按成交日筛：隔几天才成交的挂单只有成交，也要留下。"""
+    orders = to_orders([], [deal_row(oid="222", qty=2, px=1.5)], {"222": 3.0})
+    assert len(orders) == 1
+    o = orders[0]
+    assert (o["id"], o["action"], o["filled"], o["avg_fill_price"], o["commission"]) == ("futu-222", "SELL", 2, 1.5, 3.0)
+    assert o["order_time"] == o["trade_time"] == to_ms("2026-12-16 12:03:48.599")
+    assert len(orders_to_fills(orders)) == 1
+
+
+def test_partial_view_of_a_late_order_does_not_replace_the_full_one():
+    full = to_orders([order_row(qty=3)], [deal_row(qty=1, did="d1", at="2026-12-16 11:30:00.000"),
+                                          deal_row(qty=2, did="d2", at="2026-12-18 10:00:00.000")], {"111": 3.0})
+    tail = to_orders([], [deal_row(qty=2, did="d2", at="2026-12-18 10:00:00.000")], {"111": 3.0})
+    assert fetch.merge_orders(full, tail) == full
+    grown = to_orders([], [deal_row(qty=5, did="d3", at="2026-12-18 10:00:00.000")], {"111": 3.0})
+    assert fetch.merge_orders(full, grown)[0]["filled"] == 5
+
+
+def test_missing_fee_keeps_the_fee_already_on_file():
+    old = to_orders([order_row()], [deal_row(qty=2)], {"111": 3.2})
+    new = to_orders([order_row()], [deal_row(qty=2)], {})
+    assert new[0]["fee_known"] is False and new[0]["commission"] == 0
+    assert fetch.merge_orders(old, new)[0]["commission"] == 3.2
+    assert fetch.merge_orders([], new)[0]["commission"] == 0
+    changed = to_orders([order_row()], [deal_row(qty=2)], {"111": 2.5})
+    assert fetch.merge_orders(old, changed)[0]["commission"] == 2.5
+
+
 def test_fetcher_fails_fast_when_opend_is_down():
     """OpenD 没开时马上报错，不建连接（建了会一直重试，卡住 16:20 的复盘和对账）。"""
     probe = socket.socket()

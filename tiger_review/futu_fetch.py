@@ -73,6 +73,10 @@ def to_orders(order_rows: list[dict], deal_rows: list[dict], fees: dict[str, flo
 
     一张订单在成交表里只有一个合约，就合成一张；有多个合约（组合单），每个合约各成一张，
     编号加序号，费用按张数分摊。成交表里找不到的订单，退回用订单自己的成交量和均价。
+    反过来，订单表里找不到的成交也要留：富途的订单表按下单日筛、成交表按成交日筛，
+    隔几天才成交的挂单，短区间里只有成交、没有订单。
+
+    费用没查到的，fee_known 记 False，合并时不拿 0 去盖掉以前查到的费用。
 
     到期之后才出现的期权记录是富途的到期清算，不是真成交：价格为 0 的（作废）丢掉，
     交给下游按到期日收盘价自己推断，和老虎的口径一致；价格大于 0 的（按内在价值了结）
@@ -83,8 +87,11 @@ def to_orders(order_rows: list[dict], deal_rows: list[dict], fees: dict[str, flo
         if str(d.get("status", "OK")) != "OK" or float(d.get("qty") or 0) <= 0:
             continue
         deals[str(d["order_id"])][(d["code"], str(d.get("trd_side")))].append(d)
+    known = {str(o["order_id"]) for o in order_rows}
+    late = [{"order_id": oid, "order_type": "", "order_status": "FILLED_ALL", "time_in_force": "",
+             "strategy_type": "", "deals_only": True} for oid in deals if oid not in known]
     out: list[dict] = []
-    for o in order_rows:
+    for o in [*order_rows, *late]:
         oid = str(o["order_id"])
         if float(o.get("dealt_qty") or 0) <= 0 and oid not in deals:
             continue
@@ -112,8 +119,9 @@ def to_orders(order_rows: list[dict], deal_rows: list[dict], fees: dict[str, flo
                 "order_type": str(o.get("order_type")), "quantity": float(o.get("qty") or qty), "filled": qty,
                 "avg_fill_price": price, "commission": round(fee_total * qty / units, 4), "gst": 0.0,
                 "limit_price": o.get("price"), "time_in_force": str(o.get("time_in_force")),
-                "order_time": min(to_ms(o.get("create_time")), traded), "trade_time": traded,
-                "update_time": to_ms(o.get("updated_time")), "status": str(o.get("order_status")),
+                "order_time": min(to_ms(o.get("create_time")) or traded, traded), "trade_time": traded,
+                "update_time": to_ms(o.get("updated_time")) or traded, "fee_known": oid in fees,
+                "deals_only": bool(o.get("deals_only")), "status": str(o.get("order_status")),
                 "source": "futu", "is_open": None, "combo_type": None if len(groups) == 1 else str(o.get("strategy_type")),
                 "contract": contract, "contract_legs": []})
     return sorted(out, key=lambda d: d.get("trade_time") or d.get("order_time") or 0)
@@ -216,14 +224,14 @@ class FutuFetcher:
             for r in self._query(self._ctx.history_deal_list_query, **span):
                 d_rows[str(r["deal_id"])] = r
             cur = win_end + timedelta(days=1)
-        ids = list(o_rows)
+        ids = list(dict.fromkeys([*o_rows, *(str(r["order_id"]) for r in d_rows.values())]))
         fees: dict[str, float] = {}
         for i in range(0, len(ids), FEE_BATCH):
             try:
                 for r in self._query(self._ctx.order_fee_query, order_id_list=ids[i:i + FEE_BATCH]):
                     fees[str(r["order_id"])] = float(r.get("fee_amount") or 0)
-            except RuntimeError:   # 费用查不到不挡复盘：这批按 0 费用算
-                continue
+            except RuntimeError as e:   # 费用查不到不挡复盘：以前查到过的沿用，没查到过的按 0 算
+                print(f"富途订单费用有 {len(ids[i:i + FEE_BATCH])} 张没查到，这次沿用旧数或按 0 算：{e}")
         out = to_orders(list(o_rows.values()), list(d_rows.values()), fees)
         mark_pre_window_closes(out, self.positions(), datetime.now(tz=ET).date())
         return out
