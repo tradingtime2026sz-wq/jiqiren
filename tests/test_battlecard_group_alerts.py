@@ -56,6 +56,7 @@ def _write_mc_watch(v2_root: Path, playbooks: list[dict]) -> Path:
 
 
 def test_market_scripts_require_two_consecutive_closes_and_fire_once_to_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, "MARKET_SWITCH", True)   # 12-28 起默认关，这里测打开时的老行为
     monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
     monkeypatch.delenv("TOPIC_LOOP_V2_ROOT", raising=False)
     _write_odte(tmp_path / "cards", scripts={
@@ -91,6 +92,7 @@ def test_market_scripts_require_two_consecutive_closes_and_fire_once_to_group(tm
 
 
 def test_market_scripts_hold_and_cap_trigger_once_at_by(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, "MARKET_SWITCH", True)   # 12-28 起默认关，这里测打开时的老行为
     monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
     monkeypatch.delenv("TOPIC_LOOP_V2_ROOT", raising=False)
     _write_odte(tmp_path / "cards", scripts={
@@ -108,6 +110,7 @@ def test_market_scripts_hold_and_cap_trigger_once_at_by(tmp_path, monkeypatch):
 
 
 def test_attack_put_triggers_on_volume_breakdown_blocks_on_call_switch_and_stops_on_wrong_level(tmp_path, monkeypatch):
+    monkeypatch.setattr(a, "MARKET_SWITCH", True)   # 12-28 起默认关，这里测打开时的老行为
     monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
     monkeypatch.delenv("TOPIC_LOOP_V2_ROOT", raising=False)
     _write_odte(
@@ -234,11 +237,12 @@ def test_main_contradiction_group_sync_no_spam_and_dedups_with_attack_put(tmp_pa
     assert "「作战卡 · 买 Put」 NVDA 可以做（做空）" in nvda_group[0]
 
 
-def test_real_2026_12_15_frozen_replay_clean_signal_count():
+def test_real_2026_12_15_frozen_replay_clean_signal_count(monkeypatch):
     """用 2026-12-15 真实留底分钟线回放：验证 NVDA 10:11 买 Put 与 QQQ 10:15 开关 B 精准触发且不刷屏。"""
     frozen = Path("/Users/chentaotao/Codes/reports/盘前作战卡/2026-12-15/frozen")
     if not (frozen / "odte.json").exists() or not (frozen / "under_1m.json").exists():
         return
+    monkeypatch.setattr(a, "MARKET_SWITCH", True)
     c = a.load_card(DAY, source=frozen / "odte.json")
     under = json.loads((frozen / "under_1m.json").read_text(encoding="utf-8"))
     nvda = a.rth(under["US.NVDA"], DAY)
@@ -259,6 +263,33 @@ def test_real_2026_12_15_frozen_replay_clean_signal_count():
     assert len(group) == 2
     assert group[0][0] == "10:12" and "「作战卡 · 买 Put」 NVDA 可以做（做空）" in group[0][1]
     assert group[1][0] == "10:16" and "「作战卡 · 大盘开关 B」 QQQ 跌破 631.66（偏空开关触发）" in group[1][1]
+
+
+def test_market_switch_off_by_default_neither_alerts_nor_blocks_puts(tmp_path, monkeypatch):
+    """萬里 12-28：大盘只当背景。卡上就算写了大盘开关，也不发群、不拦个股买 Put。"""
+    assert a.MARKET_SWITCH is False
+    monkeypatch.setattr(a, "CARDS", tmp_path / "cards")
+    monkeypatch.delenv("TOPIC_LOOP_V2_ROOT", raising=False)
+    _write_odte(
+        tmp_path / "cards",
+        scripts={"a": {"name": "站上昨开", "level": 641.58, "dir": "站上", "by": "15:00", "side": "Call"}},
+        attack=[{"sym": "NVDA", "side": "Put", "state": "可下", "entry_level": 123.54, "wrong_level": 124.75,
+                 "prev_close": 123.62, "expiry": "2026-12-16"}],
+    )
+    c = a.load_card(DAY)
+    assert c.market_scripts == {} and [p["sym"] for p in c.attack_puts] == ["NVDA"]
+    nvda = _bars_from("09:31", [
+        (123.18, 123.56, 122.02, 122.34, 4000), (122.36, 123.10, 122.30, 122.88, 1000),
+        (122.90, 123.30, 122.60, 123.15, 1000), (123.15, 123.40, 122.70, 122.80, 900),
+        (122.80, 122.85, 122.40, 122.50, 900), (122.50, 122.60, 121.95, 121.98, 950),
+        (121.98, 122.10, 121.40, 121.50, 2800),
+    ])
+    qqq = [_bar(b["time_key"][11:16], 641.0, 642.5, 641.0, 642.0, 1000) for b in nvda]   # QQQ 一直在开关线上方
+    group = []
+    e = a.Engine(c, lambda ts, txt: group.append(txt) or True, [])
+    for i in range(1, len(nvda) + 1):
+        e.step(at(nvda[i - 1]["time_key"][11:16]), {}, {"NVDA": nvda[:i], "QQQ": qqq[:i]})
+    assert len(group) == 1 and "「作战卡 · 买 Put」 NVDA 可以做（做空）" in group[0]
 
 
 def test_watch_signals_to_group_is_off_by_default():

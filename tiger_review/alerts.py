@@ -40,9 +40,13 @@ VIXY_TRIGGER, VIXY_TRIGGER_MAX, VIXY_EXCLUDE = 0.020, 0.042, 0.061
 # river 2026-11-24：阶段性不做指数开仓，盘中提醒不再推送 QQQ/SPY 等指数的接多或恐慌做空开仓提示；QQQ/VIXY 仍保留作大盘天气读数。
 INDEX_NO_TRADE = frozenset({"QQQ", "SPY", "IWM", "DIA", "TQQQ", "SQQQ", "SPX", "XSP", "NDX"})
 # 萬里 2026-12-28：群里复杂的信息太多，盯盘单（主要矛盾选票的「可以做」「剧本破了」「验证节点」）先不发群，
-# 只发私聊；群里只留作战卡自己的提醒（大盘开关、买 Put、接针、恐慌）。
+# 只发私聊；群里只留作战卡自己的提醒（买 Put、接针、恐慌）。
 # 要恢复发群：给盘中提醒设环境变量 TIGER_WATCH_SIGNALS_TO_GROUP=1。
 WATCH_SIGNALS_TO_GROUP = os.environ.get("TIGER_WATCH_SIGNALS_TO_GROUP") == "1"
+# 萬里 2026-12-28：大盘只当背景，不再管单子。作战卡大盘开关 A / B 不发群，也不再因为 QQQ 站上某价就停掉买 Put。
+# 停之前的成绩（大盘账本 11-19 至 12-24）：触发 23 次，对 15 次平均 +0.63%，错 8 次平均 -1.63%，合计 -3.55%。
+# 要恢复：给盘中提醒设环境变量 TIGER_MARKET_SWITCH=1，并让判断表重新写 scripts。
+MARKET_SWITCH = os.environ.get("TIGER_MARKET_SWITCH") == "1"
 CBOE_UA ={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130 Safari/537.36"}
 
 
@@ -584,7 +588,7 @@ def load_card(day: date, manual: list[dict] | None = None, source: Path | None =
     mc_pbs = _load_mc_watch(day) if manual is None else []
     mc_side = {pb["sym"]: pb["side"] for pb in mc_pbs}
     mc_switches = _load_mc_switches(day) if mc_pbs else []
-    market_scripts = _parse_market_scripts(raw) if manual is None else {}
+    market_scripts = _parse_market_scripts(raw) if manual is None and MARKET_SWITCH else {}
     attack_puts = _parse_attack_puts(raw, mc_side) if manual is None else []
     if mc_pbs:
         pins = [p for p in pins if mc_side.get(p["sym"]) != "做空"]
@@ -1198,7 +1202,7 @@ class Engine:
                                                        "halted": halted, "entered": entered}})
 
     def check_market_scripts(self, at: datetime, bars: dict[str, list[dict]]) -> None:
-        """作战卡大盘开关 A / B（萬里 12-16）：QQQ 只当开关不开指数仓，每条开关每天最多发群 1 次。
+        """作战卡大盘开关 A / B（萬里 12-16；12-28 起默认关，见 MARKET_SWITCH）：每条开关每天最多发群 1 次。
 
         站上 / 跌破：在截止时间前连续 2 根 1 分钟收盘越过价位才发（过滤开盘单根毛刺）。
         守住 / 压住：走到截止时刻且全程未越过才发 1 次。
@@ -1260,7 +1264,7 @@ class Engine:
 
         进场条件：09:35 后、已出现上方破位或低开反抽靠近 VWAP/MA20 受阻，随后 1 分钟收盘同时低于
         entry_level、VWAP 与 1 分钟 MA20，创近 15 分钟收盘新低且放量（≥ 近 10 根中位量 1.2 倍）。
-        若大盘偏多开关（Call）已触发则暂停不发；进场后若 1 分钟收盘站回认错线 wrong_level 补发 1 条止损。
+        大盘开关打开时（MARKET_SWITCH），偏多开关已触发则暂停不发；进场后若 1 分钟收盘站回认错线 wrong_level 补发 1 条止损。
         """
         qqq_bars = bars.get("QQQ") or []
         sc_state = self.state.get("scripts") or {}
