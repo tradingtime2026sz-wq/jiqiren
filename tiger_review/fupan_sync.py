@@ -34,7 +34,12 @@ def merge_state(local: dict | None, remote: dict | None) -> dict | None:
         return remote
     if not remote:
         return local
-    return local if int(local.get("last_fill_ms", 0)) >= int(remote.get("last_fill_ms", 0)) else remote
+    return local if _latest_fill(local) >= _latest_fill(remote) else remote
+
+
+def _latest_fill(state: dict) -> int:
+    """状态里各家券商「报到哪一笔」的最大值（last_fill_ms 是老虎的，last_fill_ms_futu 是富途的）。"""
+    return max([int(v or 0) for k, v in state.items() if k.startswith("last_fill_ms")] or [0])
 
 
 def merge_notes(local: dict | None, remote: dict | None) -> dict:

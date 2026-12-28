@@ -25,8 +25,7 @@ def universe() -> list[tuple[str, str]]:
         for row in csv.reader(POOL.open(encoding="utf-8")):
             if row and row[0] not in SKIP:
                 out[row[0]] = row[1] if len(row) > 1 else ""
-    orders = DATA_DIR / "raw" / "orders.json"
-    if orders.exists():
+    for orders in sorted((DATA_DIR / "raw").glob("orders*.json")):   # 老虎和富途两份订单都算「你交易过」
         for o in json.loads(orders.read_text()):
             c = o.get("contract") or {}
             if c.get("sec_type") in ("OPT", "MLEG") and c.get("symbol") and c["symbol"] not in SKIP:

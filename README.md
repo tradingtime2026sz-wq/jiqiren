@@ -1,6 +1,11 @@
 # 机器人（jiqiren）
 
-老虎证券期权小账户的复盘与盘中提醒，代码目录名 `tiger-review`。
+期权账户的复盘与盘中提醒，代码目录名 `tiger-review`（最早复盘的是老虎小账户，名字沿用）。
+
+**复盘看哪个账户（2026-12-28 起默认富途）**：环境变量 `TIGER_REVIEW_BROKER`，默认 `futu`，通过本机富途 OpenD 只读查真实账户的
+历史订单、成交、费用和持仓（`tiger_review/futu_fetch.py`，不下单、不解锁交易）；设成 `tiger` 切回老虎 Open API。
+两家的订单各存各的（`data/raw/orders_futu.json` / `orders.json`），累计复盘只算当前这一家。
+富途名下有多个可用的真实美股账户时，用 `FUTU_REVIEW_ACC_TAIL=账号尾号四位` 指定。
 
 | 部分 | 入口 | 说明 |
 |---|---|---|

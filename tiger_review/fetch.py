@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
-from .config import DATA_DIR, ET, PROPS_DIR
+from .config import BROKER, DATA_DIR, ET, PROPS_DIR
 
 RAW_DIR = DATA_DIR / "raw"
 WINDOW_DAYS = 89          # 官方：查询区间不能超过 90 天
@@ -92,6 +92,9 @@ class TigerFetcher:
         self._quote = None
         self._last_call = 0.0
         self.token_refreshed = self._maybe_refresh_token()
+
+    def close(self) -> None:
+        """和 FutuFetcher 对齐：老虎客户端没有要关的长连接。"""
 
     def _maybe_refresh_token(self) -> bool:
         """TBHK 牌照的 token 30 天过期；签发超过 7 天就换新，写回凭据目录里的 token 文件。"""
@@ -214,6 +217,22 @@ class TigerFetcher:
         if hasattr(res, "to_json"):
             return json.loads(res.to_json(orient="records"))
         return _plain(res)
+
+
+def ledger_file(kind: str) -> str:
+    """当前券商的本地文件名。老虎沿用原名（orders.json），其他券商加后缀（orders_futu.json）：
+    两家的订单各放各的，不混在一个文件里，切回去旧数据还在。"""
+    return f"{kind}.json" if BROKER == "tiger" else f"{kind}_{BROKER}.json"
+
+
+def open_fetcher():
+    """按当前券商给取数对象：都有 orders(start, end)、positions()、account、token_refreshed、close()。"""
+    if BROKER == "futu":
+        from .futu_fetch import FutuFetcher
+        return FutuFetcher()
+    if BROKER == "tiger":
+        return TigerFetcher()
+    raise RuntimeError(f"不认识的券商 TIGER_REVIEW_BROKER={BROKER}（只支持 futu / tiger）")
 
 
 def save_json(name: str, payload: Any) -> Path:

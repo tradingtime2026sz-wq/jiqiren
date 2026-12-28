@@ -51,7 +51,7 @@ def run(orders: list[dict], prices: Prices, settings: Settings, start: date | No
     n_open = sum(1 for r in recs if r["status"] == "open")
     settle_notes = sorted({n for c in opt for n in c.notes})
     meta = {
-        "range": f"{start:%Y-%m-%d} 至 {end:%Y-%m-%d}", "account": account or settings.account_label,
+        "range": f"{start:%Y-%m-%d} 至 {end:%Y-%m-%d}", "account": account or settings.label(),
         "asof": f"{now:%Y-%m-%d %H:%M} 美东", "demo": demo,
         "notes": [
             f"成交订单 {len(orders)} 张，拆成 {len(fills)} 条逐腿成交；期权交易 {len(opt)} 笔，"

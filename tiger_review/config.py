@@ -1,6 +1,9 @@
 """路径、时区与用户可调参数。
 
-凭据只从本机目录读取，不写进仓库或报告：
+复盘看哪个券商账户：环境变量 TIGER_REVIEW_BROKER，默认 futu（萬里 2026-12-28：「后面不要看 tiger 了，
+看 futu 的 openD」）；设成 tiger 切回老虎。富途走本机 OpenD，不需要凭据文件。
+
+老虎的凭据只从本机目录读取，不写进仓库或报告：
 - 默认目录 ~/.config/tiger/，放老虎开发者页面导出的 tiger_openapi_config.properties
 - 可用环境变量 TIGER_PROPS_DIR 覆盖
 """
@@ -20,6 +23,8 @@ DATA_DIR = PROJECT_ROOT / "data"
 REPORTS_DIR = PROJECT_ROOT / "reports"
 PROPS_DIR = Path(os.environ.get("TIGER_PROPS_DIR", Path.home() / ".config" / "tiger"))
 SETTINGS_PATH = DATA_DIR / "settings.json"
+BROKER = os.environ.get("TIGER_REVIEW_BROKER", "futu").strip().lower()   # futu / tiger
+BROKER_NAME = {"futu": "富途", "tiger": "老虎"}.get(BROKER, BROKER)
 
 # ---- 美股交易日历（休市日 + 13:00 半日市）----
 # 正本在团队仓库 info-heat-card/references/us_market_holidays.json；读不到就用下面这份内置的兜底。
@@ -91,7 +96,7 @@ class Settings:
     post_exit_days: int = 5
     # 一个打法至少多少笔才下结论，少于此数只列为「样本不足」
     min_pattern_n: int = 3
-    account_label: str = "老虎期权账户"
+    account_label: str = ""           # 留空就按当前券商写：富途账户 / 老虎期权账户
     # 当前期权策略的开始日：复盘只算这天以后的期权交易（之前的正股等交易不属于该策略）
     strategy_start: str = "2026-10-16"
     extra: dict = field(default_factory=dict)
@@ -104,6 +109,10 @@ class Settings:
             known = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
             return cls(**known)
         return cls()
+
+    def label(self) -> str:
+        """报告抬头上的账户名：设置里写了就用设置的，没写按当前券商。"""
+        return self.account_label or ("老虎期权账户" if BROKER == "tiger" else f"{BROKER_NAME}账户")
 
     def save(self) -> None:
         """写回 data/settings.json。"""

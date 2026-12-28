@@ -795,7 +795,7 @@ def summarize(rec: dict) -> list[str]:
     line1 = "卡：" + ("；".join(cards) if cards else "今天没有进攻候选")
     t = rec["trades"]
     if not t["synced"]:
-        line2 = "你：今天的成交没对上——" + {"sync_failed": "老虎订单没同步到", "review_failed": "成交复盘没出完"}.get(
+        line2 = "你：今天的成交没对上——" + {"sync_failed": "券商订单没同步到", "review_failed": "成交复盘没出完"}.get(
             t.get("review"), "还没看到今天收盘后的成交复盘")
     elif not t["rows"]:
         line2 = "你：今天没开新仓"

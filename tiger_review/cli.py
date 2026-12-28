@@ -1,6 +1,6 @@
 """命令行入口。
 
-  python -m tiger_review doctor                 检查老虎凭据与富途行情
+  python -m tiger_review doctor                 检查券商账户（默认富途）与富途行情
   python -m tiger_review sync --since 2026-01-01 拉订单 / 持仓 / 净值到 data/raw
   python -m tiger_review review [--from --to]   出期间复盘
   python -m tiger_review day [--date]           出单日复盘（当天有动作的交易）
@@ -14,8 +14,8 @@ import json
 from pathlib import Path
 from datetime import date, datetime, timedelta
 
-from .config import ET, PROPS_DIR, REPORTS_DIR, Settings, is_trading_day
-from .fetch import load_json, merge_orders, save_json
+from .config import BROKER, BROKER_NAME, ET, PROPS_DIR, REPORTS_DIR, Settings, is_trading_day
+from .fetch import ledger_file, load_json, merge_orders, open_fetcher, save_json
 from .market import Prices
 from .pipeline import run
 from .report import render
@@ -25,9 +25,28 @@ def _mask(acct: str | None) -> str:
     return f"尾号 {str(acct)[-4:]}" if acct else "未知账户"
 
 
-def cmd_doctor(_args) -> None:
+def _doctor_futu() -> bool:
+    """富途账户能不能只读查到：账户、近 30 天成交订单数。"""
+    try:
+        f = open_fetcher()
+    except Exception as e:  # noqa: BLE001
+        print(f"[富途账户] 连不上或挑不出账户：{type(e).__name__}: {e}")
+        return False
+    try:
+        today = datetime.now(tz=ET).date()
+        n = len(f.orders(today - timedelta(days=30), today))
+        print(f"[富途账户] 只读查询可用，账户 {_mask(f.account)}；近 30 天成交订单 {n} 张")
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[富途账户] 查询失败：{type(e).__name__}: {e}")
+        return False
+    finally:
+        f.close()
+
+
+def _doctor_tiger() -> bool:
+    """老虎凭据能不能用：账户、token 到期日、近 30 天成交订单数。"""
     from .fetch import TigerFetcher
-    ok = True
     try:
         f = TigerFetcher()
         accts = f.accounts()
@@ -42,12 +61,16 @@ def cmd_doctor(_args) -> None:
         today = datetime.now(tz=ET).date()
         n = f.filled_orders_check(today - timedelta(days=30), today)
         print(f"[老虎] 近 30 天成交订单 {n} 张（独立接口对账用）")
+        return True
     except FileNotFoundError as e:
-        ok = False
         print(f"[老虎] {e}")
     except Exception as e:  # noqa: BLE001
-        ok = False
         print(f"[老虎] 调用失败：{type(e).__name__}: {e}")
+    return False
+
+
+def cmd_doctor(_args) -> None:
+    ok = _doctor_tiger() if BROKER == "tiger" else _doctor_futu()
     p = Prices()
     try:
         from futu import RET_OK
@@ -61,21 +84,24 @@ def cmd_doctor(_args) -> None:
 
 
 def cmd_sync(args) -> None:
-    from .fetch import TigerFetcher
-    f = TigerFetcher()
-    today = datetime.now(tz=ET).date()
-    since = date.fromisoformat(args.since)
-    new = f.orders(since, today)
-    merged = merge_orders(load_json("orders.json", []), new)
-    save_json("orders.json", merged)
-    save_json("positions.json", f.positions())
+    f = open_fetcher()
     try:
-        save_json("nav.json", f.nav_history(since, today))
-    except Exception as e:  # noqa: BLE001
-        print(f"净值历史没拉到：{e}")
-    save_json("meta.json", {"account": _mask(f.account), "synced_at": datetime.now(tz=ET).isoformat(),
-                            "since": since.isoformat()})
-    print(f"订单 {len(new)} 张（本地累计 {len(merged)}），持仓已更新。")
+        today = datetime.now(tz=ET).date()
+        since = date.fromisoformat(args.since)
+        new = f.orders(since, today)
+        merged = merge_orders(load_json(ledger_file("orders"), []), new)
+        save_json(ledger_file("orders"), merged)
+        save_json(ledger_file("positions"), f.positions())
+        if hasattr(f, "nav_history"):   # 净值历史只有老虎接口给
+            try:
+                save_json("nav.json", f.nav_history(since, today))
+            except Exception as e:  # noqa: BLE001
+                print(f"净值历史没拉到：{e}")
+        save_json("meta.json", {"account": _mask(f.account), "broker": BROKER,
+                                "synced_at": datetime.now(tz=ET).isoformat(), "since": since.isoformat()})
+    finally:
+        f.close()
+    print(f"{BROKER_NAME}订单 {len(new)} 张（本地累计 {len(merged)}），持仓已更新。")
 
 
 def _write(res, recs, meta, name: str) -> str:
@@ -89,7 +115,7 @@ def _write(res, recs, meta, name: str) -> str:
 
 
 def cmd_review(args) -> None:
-    orders = load_json("orders.json")
+    orders = load_json(ledger_file("orders"))
     if not orders:
         raise SystemExit("本地还没有订单，先跑 sync。")
     s = Settings.load()
@@ -98,8 +124,8 @@ def cmd_review(args) -> None:
     meta_acct = (load_json("meta.json", {}) or {}).get("account", "")
     p = Prices()
     try:
-        res, recs, meta, _ = run(orders, p, s, start, end, load_json("positions.json", []),
-                                 account=f"{s.account_label} {meta_acct}".strip())
+        res, recs, meta, _ = run(orders, p, s, start, end, load_json(ledger_file("positions"), []),
+                                 account=f"{s.label()} {meta_acct}".strip())
     finally:
         p.close()
     tag = f"{(start or date.fromisoformat(recs[0]['open_ts'][:10]) if recs else date.today()):%Y%m%d}"
@@ -107,7 +133,7 @@ def cmd_review(args) -> None:
 
 
 def cmd_day(args) -> None:
-    orders = load_json("orders.json")
+    orders = load_json(ledger_file("orders"))
     if not orders:
         raise SystemExit("本地还没有订单，先跑 sync。")
     d = date.fromisoformat(args.date) if args.date else datetime.now(tz=ET).date()
@@ -115,7 +141,7 @@ def cmd_day(args) -> None:
     p = Prices()
     try:
         start = date.fromisoformat(args.since or s.strategy_start)
-        res, recs, meta, _ = run(orders, p, s, start, None, load_json("positions.json", []))
+        res, recs, meta, _ = run(orders, p, s, start, None, load_json(ledger_file("positions"), []))
     finally:
         p.close()
     todays = [r for r in recs if any(e["ts"][:10] == d.isoformat() for e in r["events"])]
@@ -269,12 +295,12 @@ def _auto_review(args) -> None:
     都不会漏报也不会重复报。没有新成交不打扰，出错才报。
     """
     import shutil
-    from .fetch import TigerFetcher
     s = Settings.load()
     start = date.fromisoformat(s.strategy_start)
     today = datetime.now(tz=ET).date()
     state = load_json("auto_state.json", {}) or {}
-    last_ms = int(state.get("last_fill_ms", 0))
+    fill_key = "last_fill_ms" if BROKER == "tiger" else f"last_fill_ms_{BROKER}"   # 每家券商各记各的「报到哪一笔」
+    last_ms = int(state.get(fill_key, 0))
     scheduled = bool(getattr(args, "scheduled", False))
     covered = _covered_day(datetime.now(tz=ET))
     if scheduled and state.get("last_review_date") == covered.isoformat():
@@ -283,16 +309,22 @@ def _auto_review(args) -> None:
     if not scheduled:
         state["last_review_date"] = covered.isoformat()
         save_json("auto_state.json", state)
+    f = None
     try:
-        f = TigerFetcher()
-        merged = merge_orders(load_json("orders.json", []), f.orders(start, today))
-        save_json("orders.json", merged)
+        f = open_fetcher()
+        merged = merge_orders(load_json(ledger_file("orders"), []), f.orders(start, today))
+        save_json(ledger_file("orders"), merged)
         positions = f.positions()
-        save_json("positions.json", positions)
+        save_json(ledger_file("positions"), positions)
+        save_json("meta.json", {"account": _mask(f.account), "broker": BROKER,
+                                "synced_at": datetime.now(tz=ET).isoformat(), "since": start.isoformat()})
     except Exception as e:  # noqa: BLE001
         _log(f"同步失败 {type(e).__name__}: {e}")
-        _notify("今天的复盘没跑成", f"拉老虎订单时出错（{type(e).__name__}），复盘先停下，等我处理。")
+        _notify("今天的复盘没跑成", f"拉{BROKER_NAME}订单时出错（{type(e).__name__}），复盘先停下，等我处理。")
         raise SystemExit(1)
+    finally:
+        if f is not None:
+            f.close()
     if f.token_refreshed:
         _log("token 已自动续期")
     new = [o for o in merged if (o.get("contract") or {}).get("sec_type") in ("OPT", "MLEG")
@@ -327,14 +359,15 @@ def _auto_review(args) -> None:
     if day_path:
         shutil.copyfile(day_path, REPORTS_DIR / "最新-今日复盘.html")
     shutil.copyfile(cum, REPORTS_DIR / "最新-策略累计复盘.html")
-    if positions:
-        warn.append(f"还有 {len(positions)} 个持仓未了结，按持仓中处理")
+    open_opts = [x for x in positions if (x.get("contract") or {}).get("sec_type") == "OPT"]   # 只数期权：富途账户里还有长期拿的正股
+    if open_opts:
+        warn.append(f"还有 {len(open_opts)} 个期权持仓未了结，按持仓中处理")
     ov = res.get("overall") or {}
     text = ("；".join(texts) + f"；累计 {ov.get('n', 0)} 笔净 "
             f"{'+' if ov.get('pnl', 0) >= 0 else '-'}${abs(ov.get('pnl', 0)):,.0f}。")
     if warn:
         text += " 注意：" + "；".join(warn)
-    state.update({"last_fill_ms": max(int(o["trade_time"]) for o in new),
+    state.update({fill_key: max(int(o["trade_time"]) for o in new),
                   "reported_at": datetime.now(tz=ET).isoformat(),
                   "last_review_date": covered.isoformat()})
     save_json("auto_state.json", state)
